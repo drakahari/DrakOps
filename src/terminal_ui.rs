@@ -284,6 +284,17 @@ impl TerminalUi {
     pub(super) fn can_offer_new_tab(&self,device:&Device,route:Route)->bool{
         self.matching_tab(device,route,false).is_some()
     }
+    // Unlike Connect, Show session must never launch SSH if the tab just ended.
+    pub(super) fn show_session(&mut self, device: &Device, route: Route) {
+        let Some(index) = self.matching_tab(device, route, false) else {
+            self.show = true;
+            self.notice = "That session ended. Choose Connect to start a new one.".into();
+            return;
+        };
+        self.select(index);
+        self.show = true;
+        self.capture = false;
+    }
     pub(super) fn has_tab_space(&self)->bool{self.tabs.len()<MAX_TABS}
     pub(super) fn start(&mut self,device:&Device,route:Route,demo:bool){
         self.start_with(device,route,demo,false,|args|Session::start(args,12,82));
@@ -320,7 +331,7 @@ impl TerminalUi {
         let mut tab=TerminalTab {
             id:self.next_tab_id,
             name:title,
-            target:format!("{}  |  {}",crate::endpoint(device,route),route.label()),
+            target:format!("{}  |  {}",crate::endpoint(device,route),device.address_source(route)),
             destination:Some((device.clone(),route)),
             ..Default::default()
         };
@@ -1643,6 +1654,47 @@ mod tests {
         let active=deck.tabs[deck.selected].session.as_mut().unwrap();
         active.send(b"still-active\r").unwrap();
         until(active,|s|s.screen().contents().contains("[fixture-got:still-active]"));
+    }
+
+    #[test]
+    fn show_session_only_reveals_a_matching_open_endpoint_without_capturing_input() {
+        let device = Device {
+            alias: "lab".into(), user: "alex".into(), port: 2222,
+            host: "lab.example".into(), lan: "192.0.2.2".into(), ..Default::default()
+        };
+        let (session, io) = crate::terminal::tests::synthetic_io();
+        let mut deck = TerminalUi::default();
+        deck.tabs.push(TerminalTab::default());
+        deck.tabs.push(TerminalTab {
+            id: 9, destination: Some((device.clone(), Route::Saved)),
+            session: Some(session), ..Default::default()
+        });
+        assert!(deck.can_offer_new_tab(&device, Route::Saved));
+        assert!(!deck.can_offer_new_tab(&device, Route::Lan));
+        for other in [
+            Device { user: "other".into(), ..device.clone() },
+            Device { port: 22, ..device.clone() },
+            Device { host: "other.example".into(), ..device.clone() },
+        ] {
+            assert!(!deck.can_offer_new_tab(&other, Route::Saved));
+        }
+        deck.tabs[1].closing = true;
+        assert!(!deck.can_offer_new_tab(&device, Route::Saved));
+        deck.tabs[1].closing = false;
+        deck.capture = true;
+        deck.show_session(&device, Route::Saved);
+        assert!(deck.show && !deck.capture);
+        assert_eq!(deck.selected, 1);
+        assert_eq!(deck.tabs.len(), 2);
+        assert!(io.input.try_recv().is_err());
+
+        io.finish();
+        deck.poll();
+        assert!(!deck.can_offer_new_tab(&device, Route::Saved));
+        deck.show_session(&device, Route::Saved);
+        assert_eq!(deck.tabs.len(), 2);
+        assert!(deck.notice.contains("ended"));
+        assert!(!deck.active());
     }
 
     #[test]

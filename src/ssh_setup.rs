@@ -323,7 +323,10 @@ impl Setup {
         });
     }
 
-    pub(super) fn show(mut self,ctx:&egui::Context,attempts:&mut InstallAttempts,terminal:&mut crate::terminal_ui::TerminalUi,connection_allowed:bool)->Option<Self>{
+    pub(super) fn show(
+        mut self, ctx: &egui::Context, attempts: &mut InstallAttempts,
+        terminal: &mut crate::terminal_ui::TerminalUi, connection_allowed: bool, target_visible: bool,
+    ) -> Option<Self> {
         if let Some(picker)=&self.picker {
             match picker.try_recv(){
                 Ok(choice)=>{self.picker=None;if choice.is_some(){self.choose_key(choice);self.review_selected();}}
@@ -342,6 +345,11 @@ impl Setup {
         wizard_window(ctx,&mut open).show(ctx,|ui|{
             wizard_style(ui);
                 let name=if self.device.name.is_empty(){&self.device.alias}else{&self.device.name};
+                if !target_visible {
+                    ui.heading("SSH setup paused");
+                    ui.label(format!("Select {name} or clear the device search to resume setup for {}.", self.device.alias));
+                    return;
+                }
                 wizard_secondary(ui,if self.reviewing{"STEP 2 OF 2"}else{"STEP 1 OF 2"});
                 ui.heading(if self.reviewing{"Review and install"}else{"Choose your SSH key"});
                 wizard_secondary(ui,&format!("{name} · {}",self.device.user));
@@ -388,7 +396,7 @@ impl Setup {
                             ui.spacing_mut().item_spacing.y=5.;
                             ui.strong("Destination");
                             ui.label(crate::endpoint(&self.device,self.route));
-                            wizard_secondary(ui,&format!("{} route",self.route.label()));
+                            wizard_secondary(ui,&format!("Address source: {}", self.device.address_source(self.route)));
                             if let Some(Ok(key))=&self.key_check {
                                 ui.strong("Public key");
                                 let path=&key.source;

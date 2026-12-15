@@ -56,6 +56,18 @@ fn select_csv_path(current:&mut String,result:Option<PathBuf>)->bool {
     false
 }
 
+// Search can hide a selection, but must never choose a different SSH target.
+fn visible_selection<'a>(book: &'a Book, selected: Option<&str>, query: &str) -> Option<&'a Device> {
+    let alias = selected?;
+    book.devices.iter().find(|d| d.alias == alias && d.matches(query))
+}
+
+// An already open wizard can keep polling, but not offer actions for a filtered-out target.
+fn setup_matches_search(setup: &ssh_setup::Setup, book: &Book, selected: Option<&str>, query: &str) -> bool {
+    query.trim().is_empty()
+        || visible_selection(book, selected, query).is_some_and(|device| setup.refers_to(device))
+}
+
 fn connection_routes(device:&Device)->Vec<Route>{
     let mut routes=Vec::new();
     for route in Route::ALL{
@@ -203,26 +215,121 @@ impl App {
     fn details(&mut self, ctx:&egui::Context) {
         egui::CentralPanel::default().show(ctx,|ui| {
             ui.add_space(8.);
-            let Some(d)=self.book.devices.iter().find(|d|Some(d.alias.as_str())==self.selected.as_deref()).cloned() else {
+            let Some(d) = visible_selection(&self.book, self.selected.as_deref(), &self.query).cloned() else {
+                if !self.book.devices.is_empty() {
+                    ui.heading("Select a device");
+                    if self.query.trim().is_empty() {
+                        ui.label("Choose a device from the list to see its connection details.");
+                    } else {
+                        ui.label("Your search hides the selected device. Choose a result or clear the search.");
+                        if ui.button("Clear search").clicked() {
+                            self.query.clear();
+                        }
+                    }
+                    return;
+                }
                 ui.heading("Your connections, in one place");
                 ui.weak("Save a device or import an existing hosts.csv. Nothing connects until you ask.");
                 ui.add_space(12.);
                 if let Some(p)=&self.path {ui.collapsing("Inventory storage",|ui|{ui.monospace(p.display().to_string());});}
                 return;
             };
-            ScrollArea::vertical().show(ui,|ui|{
+            ScrollArea::vertical().id_salt(("device-details", &d.alias)).show(ui,|ui|{
                 ui.spacing_mut().item_spacing = egui::vec2(10., 9.);
-                ui.horizontal_wrapped(|ui| {
-                    device_art::illustration(ui,d.kind,86.);
+                ui.horizontal(|ui| {
+                    device_art::illustration(ui, d.kind, 46.);
                     ui.vertical(|ui| {
-                        ui.weak(d.kind.label());
-                        ui.add(egui::Label::new(RichText::new(d.title()).size(25.).strong()).wrap());
-                        if !d.tags.is_empty() {ui.weak(&d.tags);}
+                        ui.add(egui::Label::new(RichText::new(d.title()).size(22.).strong()).wrap());
+                        if d.name.is_empty() {
+                            ui.weak(d.kind.label());
+                        } else {
+                            ui.weak(format!("{} · {}", d.alias, d.kind.label()));
+                        }
                     });
                 });
-                ui.add_space(9.);
-                let available=connection_routes(&d);
-                let mut route=connection_route(&self.routes,&d);
+                let available = connection_routes(&d);
+                let mut route = connection_route(&self.routes, &d);
+                if !available.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong("Address source");
+                        if available.len()>1 {
+                            let previous=route;
+                            ComboBox::from_id_salt(("device-route",&d.alias)).selected_text("Change route").show_ui(ui,|ui|{
+                                for candidate in &available {
+                                    ui.selectable_value(&mut route,*candidate,format!("{} · {}",d.address_source(*candidate),endpoint(&d,*candidate)));
+                                }
+                            });
+                            if route!=previous {
+                                if route==Route::Saved {self.routes.remove(&d.alias);}
+                                else {self.routes.insert(d.alias.clone(),(route,d.address(route).to_owned()));}
+                            }
+                        }
+                        ui.label(d.address_source(route));
+                    });
+                    ui.add(egui::Label::new(RichText::new(endpoint(&d, route)).monospace().strong()).wrap());
+                }
+                if let Ok(command)=d.ssh(route) {
+                    ui.horizontal_wrapped(|ui|{
+                        let live=self.path.is_some() && !self.locked && self.terminal.can_offer_new_tab(&d,route);
+                        let (connect,options)=if live {
+                            let (main,options)=theme::connect_split(ui);
+                            (main,Some(options))
+                        } else {
+                            (theme::primary_button(ui,if self.path.is_some() {"Connect"} else {"Preview terminal"},!self.locked,egui::vec2(110.,33.)),None)
+                        };
+                        let hint = if live {
+                            "Show the existing session for this user, host and port. No new connection."
+                        } else {
+                            "Use an already verified SSH host. First connection or changed identity? See Verify this server."
+                        };
+                        if connect.on_hover_text(hint).clicked() {
+                            if live {
+                                self.terminal.show_session(&d, route);
+                            } else {
+                                self.terminal.start(&d, route, self.path.is_none());
+                            }
+                        }
+                        if let Some(options)=options{
+                            egui::Popup::menu(&options).show(|ui|{
+                                let space=self.terminal.has_tab_space();
+                                if ui.add_enabled(space,egui::Button::new("Open new SSH tab")).clicked(){
+                                    self.terminal.start_new_tab(&d,route);
+                                    ui.close();
+                                }
+                                if !space{ui.weak("Close a tab to open another session.");}
+                            });
+                        }
+                        if ui.add(egui::Button::new("Copy command").min_size(egui::vec2(105.,32.))).clicked() {
+                            ctx.copy_text(command.clone());self.report(Ok("SSH command copied.".into()));
+                        }
+                        if ui.add(egui::Button::new("Copy details").min_size(egui::vec2(90.,32.))).clicked() {
+                            ctx.copy_text(format!("Device: {}\nAlias: {}\nHost: {}\nSSH username: {}\nPort: {}\nAddress source: {}",
+                              d.title(),d.alias,d.address(route),d.user,d.port,d.address_source(route)));
+                            self.report(Ok("Connection details copied.".into()));
+                        }
+                    });
+                    ui.add(egui::Label::new(RichText::new(command).monospace()).wrap());
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add_enabled(self.path.is_some(),egui::Button::new("Open in external terminal").min_size(egui::vec2(156.,33.)))
+                            .on_hover_text("Use OpenSSH in a separate window. Verify the fingerprint before accepting a first-time host.").clicked() {
+                            self.report(external_terminal::open(&d,route).map(|_|"External terminal launch requested. Follow the prompts there.".into()));
+                        }
+                        if ui.add_enabled(self.path.is_some() && !self.locked,egui::Button::new("Set up SSH").min_size(egui::vec2(97.,33.))).clicked(){
+                            self.setup=Some(ssh_setup::Setup::new(d.clone(),route));
+                        }
+                    });
+                    if self.path.is_some(){
+                        ui.collapsing("Verify this server", |ui| {
+                            ssh_setup::verification_guidance(ui);
+                            if ui.button("Open in external terminal").clicked(){
+                                self.report(external_terminal::open(&d,route).map(|_|"External terminal launch requested. Verify the server identity there.".into()));
+                            }
+                        });
+                    }
+                }
+                ui.separator();
+                ui.strong("Device details");
+                if !d.tags.is_empty() { ui.weak(&d.tags); }
                 ui.horizontal_wrapped(|ui| {
                     if ui.add_enabled(!self.locked,egui::Button::new("Edit device").min_size(egui::vec2(88.,31.))).clicked() {self.open_editor(d.clone(),Some(d.clone()));}
                     let busy=self.terminal.refers_to(&d);
@@ -239,75 +346,6 @@ impl App {
                     }
                 });
                 if !d.notes.is_empty() {ui.add_space(10.);ui.label(RichText::new("Notes").strong());ui.label(&d.notes);}
-                ui.add_space(12.);
-                if d.ssh_args(route).is_ok(){
-                    ui.horizontal_wrapped(|ui| {
-                        ui.strong("Connect to");
-                        if available.len()>1 {
-                            let previous=route;
-                            ComboBox::from_id_salt(("device-route",&d.alias)).selected_text("Change route").show_ui(ui,|ui|{
-                                for candidate in &available {
-                                    ui.selectable_value(&mut route,*candidate,format!("{} · {}",candidate.label(),endpoint(&d,*candidate)));
-                                }
-                            });
-                            if route!=previous {
-                                if route==Route::Saved {self.routes.remove(&d.alias);}
-                                else {self.routes.insert(d.alias.clone(),(route,d.address(route).to_owned()));}
-                            }
-                        }
-                        ui.label(RichText::new(format!("{} · {}",endpoint(&d,route),route.label())).monospace());
-                    });
-                }
-                if let Ok(command)=d.ssh(route) {
-                    ui.label(RichText::new(command.clone()).monospace());
-                    ui.add_space(5.);
-                    ui.horizontal_wrapped(|ui|{
-                        let live=self.path.is_some() && !self.locked && self.terminal.can_offer_new_tab(&d,route);
-                        let (connect,options)=if live {
-                            let (main,options)=theme::connect_split(ui);
-                            (main,Some(options))
-                        } else {
-                            (theme::primary_button(ui,if self.path.is_some() {"Connect"} else {"Preview terminal"},!self.locked,egui::vec2(110.,33.)),None)
-                        };
-                        if connect.on_hover_text("Use an already verified SSH host. First connection or changed identity? See Verify this server.").clicked() {
-                            self.terminal.start(&d,route,self.path.is_none());
-                        }
-                        if let Some(options)=options{
-                            egui::Popup::menu(&options).show(|ui|{
-                                let space=self.terminal.has_tab_space();
-                                if ui.add_enabled(space,egui::Button::new("Open new SSH tab")).clicked(){
-                                    self.terminal.start_new_tab(&d,route);
-                                    ui.close();
-                                }
-                                if !space{ui.weak("Close a tab to open another session.");}
-                            });
-                        }
-                        if ui.add_enabled(self.path.is_some(),egui::Button::new("Open in external terminal").min_size(egui::vec2(156.,33.)))
-                            .on_hover_text("Use OpenSSH in a separate window. Verify the fingerprint before accepting a first-time host.").clicked() {
-                            self.report(external_terminal::open(&d,route).map(|_|"External terminal launch requested. Follow the prompts there.".into()));
-                        }
-                        if ui.add_enabled(self.path.is_some() && !self.locked,egui::Button::new("Set up SSH").min_size(egui::vec2(97.,33.))).clicked(){
-                            self.setup=Some(ssh_setup::Setup::new(d.clone(),route));
-                        }
-
-                        if ui.add(egui::Button::new("Copy command").min_size(egui::vec2(105.,32.))).clicked() {
-                            ctx.copy_text(command.clone());self.report(Ok("SSH command copied.".into()));
-                        }
-                        if ui.add(egui::Button::new("Copy details").min_size(egui::vec2(90.,32.))).clicked() {
-                            ctx.copy_text(format!("Device: {}\nAlias: {}\nHost: {}\nSSH username: {}\nPort: {}\nRoute: {}",
-                              d.title(),d.alias,d.address(route),d.user,d.port,route.label()));
-                            self.report(Ok("Connection details copied.".into()));
-                        }
-                    });
-                    if self.path.is_some(){
-                        ui.collapsing("Verify this server", |ui| {
-                            ssh_setup::verification_guidance(ui);
-                            if ui.button("Open in external terminal").clicked(){
-                                self.report(external_terminal::open(&d,route).map(|_|"External terminal launch requested. Verify the server identity there.".into()));
-                            }
-                        });
-                    }
-                }
             });
         });
     }
@@ -656,9 +694,15 @@ impl eframe::App for App {
             else {ui.label(&self.status);}
             if self.last_removed.is_some() && ui.button("Undo last device removal").clicked(){self.undo_remove();}
         });
-        self.terminal_panel(ctx,_frame); self.sidebar(ctx);self.details(ctx); if let Some(setup)=self.setup.take(){
-            self.setup=setup.show(ctx,&mut self.key_install_attempts,&mut self.terminal,self.path.is_some() && !self.locked);
-        }self.edit_window(ctx);self.import_window(ctx);self.discovery_window(ctx);self.lan_window(ctx);self.remove_dialog(ctx);
+        self.terminal_panel(ctx,_frame);
+        self.sidebar(ctx);
+        self.details(ctx);
+        if let Some(setup) = self.setup.take() {
+            let target_visible = setup_matches_search(&setup, &self.book, self.selected.as_deref(), &self.query);
+            self.setup = setup.show(ctx, &mut self.key_install_attempts, &mut self.terminal,
+                self.path.is_some() && !self.locked, target_visible);
+        }
+        self.edit_window(ctx);self.import_window(ctx);self.discovery_window(ctx);self.lan_window(ctx);self.remove_dialog(ctx);
         if self.show_about {
             let mut open=self.show_about;
             egui::Window::new("About DrakOps").open(&mut open).resizable(false).collapsible(false)
@@ -720,6 +764,68 @@ fn main()->eframe::Result {
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn device_search_never_retargets_or_forgets_a_hidden_selection() {
+        let book = demo_book();
+        let selected = Some("fedora");
+        let mut query = String::from("  PvE  ");
+        assert_eq!(book.devices.iter().filter(|d| d.matches(&query)).count(), 1);
+        assert_eq!(visible_selection(&book, selected, &query), None);
+        assert_eq!(visible_selection(&book, Some("pve"), &query), Some(&book.devices[1]));
+        assert_eq!(visible_selection(&book, selected, "no matches"), None);
+        query.clear();
+        assert_eq!(visible_selection(&book, selected, &query), Some(&book.devices[0]));
+    }
+
+    #[test]
+    fn device_search_rechecks_current_inventory_without_selecting_a_neighbor() {
+        let mut book = demo_book();
+        let selected = Some("fedora");
+        assert!(visible_selection(&book, selected, "WORKSTATIONS").is_some());
+        assert!(visible_selection(&book, selected, "192.0.2.16").is_some());
+        book.devices[0].tags.clear();
+        assert!(visible_selection(&book, selected, "WORKSTATIONS").is_none());
+        book.devices.remove(0);
+        assert!(visible_selection(&book, selected, "").is_none());
+        assert!(visible_selection(&book, None, "pve").is_none());
+        assert!(visible_selection(&Book::default(), selected, "").is_none());
+    }
+
+    #[test]
+    fn device_search_pauses_setup_for_the_old_target_without_redirecting_it() {
+        let book = demo_book();
+        let setup = ssh_setup::Setup::new(book.devices[0].clone(), Route::Lan);
+        assert!(!setup_matches_search(&setup, &book, Some("fedora"), "pve"));
+        assert!(!setup_matches_search(&setup, &book, Some("pve"), "pve"));
+        assert!(setup_matches_search(&setup, &book, Some("fedora"), "framework"));
+        assert!(setup_matches_search(&setup, &book, Some("fedora"), ""));
+        assert!(setup.refers_to(&book.devices[0]));
+    }
+
+    #[test]
+    fn connection_header_names_the_address_source_without_changing_ssh_targets() {
+        let mut d = Device {
+            alias: "lab".into(), user: "alex".into(), port: 2222,
+            lan: "2001:db8::8".into(), ..Default::default()
+        };
+        assert_eq!(d.address_source(Route::Saved), "LAN (default)");
+        assert_eq!(endpoint(&d, Route::Saved), "alex@[2001:db8::8]:2222");
+        assert_eq!(d.ssh(Route::Saved), d.ssh(Route::Lan));
+        d.tailscale = "lab.example".into();
+        assert_eq!(d.address_source(Route::Saved), "Tailscale (default)");
+        assert_eq!(d.address_source(Route::Lan), "LAN");
+        assert_eq!(endpoint(&d, Route::Saved), "alex@lab.example:2222");
+        assert_eq!(d.ssh(Route::Saved), d.ssh(Route::Tailscale));
+        assert_eq!(connection_routes(&d), vec![Route::Saved, Route::Lan]);
+        d.host = "saved.example".into();
+        assert_eq!(d.address_source(Route::Saved), "Saved host");
+        assert_eq!(d.address_source(Route::Tailscale), "Tailscale");
+        assert_eq!(d.ssh(Route::Saved).unwrap(), "ssh -l alex -p 2222 -- saved.example");
+        d.host = d.tailscale.clone();
+        assert_eq!(d.address_source(Route::Saved), "Saved host");
+        assert_eq!(connection_routes(&d), vec![Route::Saved, Route::Lan]);
+    }
+
     #[test] fn brand_icon_decodes_at_expected_size(){
         let icon=eframe::icon_data::from_png_bytes(include_bytes!("../assets/brand/drakops.png")).unwrap();
         assert_eq!((icon.width,icon.height),(256,256));
