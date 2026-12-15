@@ -543,7 +543,7 @@ struct TerminalInput {
     copy:bool,
 }
 
-fn input_batch(events:&mut Vec<egui::Event>,app_cursor:bool,mac:bool,linux_paste:bool)->TerminalInput{
+fn input_batch(events:&mut Vec<egui::Event>,app_cursor:bool,mac:bool,guarded_paste:bool)->TerminalInput{
     let mut result=TerminalInput::default();
     let mut ambiguous=false;
     let mut pending_alt: Option<Option<u8>>=None;
@@ -565,10 +565,10 @@ fn input_batch(events:&mut Vec<egui::Event>,app_cursor:bool,mac:bool,linux_paste
             if !mac && let Some(byte)=fallback {append(&mut result,&[27,byte]);}
         }
         match e {
-            // Linux egui translates both standard paste chords into a
+            // On Linux and Windows, egui translates both paste chords into a
             // native Paste event. Accept it only after terminal focus
             // is explicitly armed; leave other platform policies intact.
-            egui::Event::Paste(_) if !mac && !linux_paste=>{ambiguous=true;return false;}
+            egui::Event::Paste(_) if !mac && !guarded_paste=>{ambiguous=true;return false;}
             egui::Event::Paste(s)=>{
                 if result.paste.is_none(){result.paste=Some(s.clone());}
                 return false;
@@ -674,7 +674,7 @@ fn keyboard(ui: &mut egui::Ui, hit: &egui::Response, requested: bool, running: b
     }
     if !*captured { return TerminalInput::default(); }
     ui.memory_mut(|m|m.set_focus_lock_filter(hit.id, egui::EventFilter { tab:true, horizontal_arrows:true, vertical_arrows:true, escape:true }));
-    ui.input_mut(|i| input_batch(&mut i.events,app_cursor,cfg!(target_os="macos"),cfg!(target_os="linux")))
+    ui.input_mut(|i| input_batch(&mut i.events,app_cursor,cfg!(target_os="macos"),cfg!(any(target_os="linux",windows))))
 }
 
 impl App {
@@ -763,7 +763,7 @@ impl TerminalUi {
                 let mut page_direction=0_isize;
                 let (mut offset, limit)=t.session.as_mut().map(Session::scrollback).unwrap_or_default();
                 let alternate=t.session.as_ref().is_some_and(|s|s.screen().alternate_screen());
-                let bracketed=cfg!(target_os="linux") && t.session.as_ref().is_some_and(|s|s.screen().bracketed_paste());
+                let bracketed=cfg!(any(target_os="linux",windows)) && t.session.as_ref().is_some_and(|s|s.screen().bracketed_paste());
                 let page_rows=t.session.as_ref().map_or(1,|s|s.screen().size().0.saturating_sub(1).max(1)) as isize;
                 let previous_font=deck.terminal_font;
                 ui.horizontal_wrapped(|ui| {
@@ -971,17 +971,17 @@ impl TerminalUi {
                     match routed.paste {
                         Some(text)=> {
                             let multiline=text.trim_end_matches(['\r','\n']).contains(['\r','\n']);
-                            if cfg!(target_os="linux") && text.trim_end_matches(['\r','\n']).len()>PASTE_LIMIT {
+                            if cfg!(any(target_os="linux",windows)) && text.trim_end_matches(['\r','\n']).len()>PASTE_LIMIT {
                                 t.error="Paste is limited to 4 KiB.".into();
                                 Vec::new()
-                            } else if cfg!(target_os="linux") && multiline {
+                            } else if cfg!(any(target_os="linux",windows)) && multiline {
                                 // Never send real line breaks from the shortcut itself.
                                 deck.paste_draft=Some(PasteDraft{text,first_frame:true});
                                 deck.capture=false;
                                 Vec::new()
                             } else {
                                 match paste_bytes(&text) {
-                                    Ok(_) if cfg!(target_os="linux") && alternate && !bracketed => {
+                                    Ok(_) if cfg!(any(target_os="linux",windows)) && alternate && !bracketed => {
                                         t.error="Direct paste is unavailable in this full-screen program. Use Paste to review the text.".into();
                                         Vec::new()
                                     }
@@ -1516,7 +1516,7 @@ mod tests {
     }
 
     #[test]
-    fn linux_paste_event_drops_enter_and_ignores_duplicate_payloads() {
+    fn guarded_paste_event_drops_enter_and_ignores_duplicate_payloads() {
         let mut events=vec![
             egui::Event::Paste("hostname\r\n".into()),
             egui::Event::Paste("duplicate".into()),
@@ -1539,9 +1539,9 @@ mod tests {
         assert!(reviewed_paste_bytes(&format!("a\n{}", "x".repeat(PASTE_LIMIT)),true).is_err());
     }
 
-    #[cfg(target_os="linux")]
+    #[cfg(any(target_os="linux",windows))]
     #[test]
-    fn focused_linux_terminal_pastes_one_line_and_reviews_multiple_lines_locally() {
+    fn focused_terminal_pastes_one_line_and_reviews_multiple_lines_locally() {
         let ctx=egui::Context::default();
         let (session,io)=crate::terminal::tests::synthetic_io();
         let mut deck=TerminalUi {
