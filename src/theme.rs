@@ -232,7 +232,7 @@ pub fn connect_split(ui:&mut egui::Ui)->(egui::Response,egui::Response) {
     ui.horizontal(|ui|{
         ui.spacing_mut().item_spacing.x=0.;
         primary_visuals(ui.visuals_mut(),colors);
-        let main=ui.add(egui::Button::new("Connect").min_size(egui::vec2(110.,33.))
+        let main=ui.add(egui::Button::new("Return to tab").min_size(egui::vec2(110.,33.))
             .corner_radius(egui::CornerRadius{nw:6,sw:6,ne:0,se:0}));
         let arrow=ui.add(egui::Button::new("").min_size(egui::vec2(36.,33.))
             .corner_radius(egui::CornerRadius{nw:0,sw:0,ne:6,se:6}));

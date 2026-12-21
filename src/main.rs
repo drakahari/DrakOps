@@ -1,5 +1,8 @@
 #![cfg_attr(all(target_os="windows", not(debug_assertions)), windows_subsystem="windows")]
 mod book;
+mod cockpit;
+mod editor;
+use editor::Edit;
 mod csv_review;
 mod theme;
 mod discovery;
@@ -19,14 +22,14 @@ use std::{collections::{BTreeMap, HashSet}, path::PathBuf};
 
 const TITLE: &str = "DrakOps | Home SysOps";
 const SUBTITLE: &str = "Home SysOps";
+const COMPACT_HEIGHT: f32 = 250.;
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-#[derive(Clone)]
-struct Edit { original: Option<Device>, device: Device, port: String }
 struct App {
     header_icon: Option<egui::TextureHandle>,
     show_about: bool,
     book: Book, path: Option<PathBuf>, revision: Revision, inventory_conflict: bool, locked: bool, error: Option<String>, status: String,
+    search_index: usize, reveal_selection: bool, focus_primary: bool,
     selected: Option<String>, query: String, routes: BTreeMap<String,(Route,String)>,
     editor: Option<Edit>, show_import: bool, import_path: String, import_picker: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>, review: Option<Vec<Device>>, csv_review: csv_review::CsvReview,
     lan: lan_review::LanState,
@@ -56,6 +59,17 @@ fn select_csv_path(current:&mut String,result:Option<PathBuf>)->bool {
     false
 }
 
+// Search can hide a selection, but must never choose a different SSH target.
+fn visible_selection<'a>(book: &'a Book, selected: Option<&str>, query: &str) -> Option<&'a Device> {
+    let alias = selected?;
+    book.devices.iter().find(|d| d.alias == alias && d.matches(query))
+}
+
+// An already open wizard can keep polling, but not offer actions for a filtered-out target.
+fn setup_matches_search(setup: &ssh_setup::Setup, book: &Book, selected: Option<&str>, query: &str) -> bool {
+    visible_selection(book, selected, query).is_some_and(|device| setup.refers_to(device))
+}
+
 fn connection_routes(device:&Device)->Vec<Route>{
     let mut routes=Vec::new();
     for route in Route::ALL{
@@ -77,6 +91,9 @@ fn endpoint(device:&Device,route:Route)->String{
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, demo: bool) -> Self {
         let path = if demo { None } else {directories::ProjectDirs::from("net","HomeOps","HomeOps").map(|d|d.data_local_dir().join("device-book.json"))};
+        Self::from_inventory(cc, demo, path)
+    }
+    fn from_inventory(cc: &eframe::CreationContext<'_>, demo: bool, path: Option<PathBuf>) -> Self {
         let unreadable = !demo && path.is_none();
         let (book, revision, error) = if demo { (demo_book(), Revision::default(), None) } else if let Some(p)=&path {
             match Book::read(p) {
@@ -99,7 +116,7 @@ impl App {
             show_about:false,
             selected:book.devices.first().map(|d|d.alias.clone()), locked:unreadable||error.is_some(),
             book,path,revision,inventory_conflict:false,error,status:if demo { "Demonstration profile · not saved".into() } else { String::new() },
-            query:String::new(),routes:Default::default(),editor:None,
+            search_index:0,reveal_selection:false,focus_primary:false,query:String::new(),routes:Default::default(),editor:None,
             show_import:false,import_path,import_picker:None,review:None,csv_review:Default::default(),
             lan: Default::default(),
             terminal: Default::default(),
@@ -134,14 +151,32 @@ impl App {
     fn reload_inventory(&mut self, ctx:&egui::Context) -> Result<String,String> {
         let path=self.path.as_ref().ok_or("No saved inventory is available.")?;
         let (book,revision)=Book::read(path)?;
-        self.selected=self.selected.take().filter(|alias|book.devices.iter().any(|d|&d.alias==alias))
-            .or_else(||book.devices.first().map(|d|d.alias.clone()));
+        // A missing file is a valid first run, but never evidence that an
+        // unreadable file was repaired.
+        if self.locked && revision == Revision::default() {
+            return Err("Inventory file missing. Restore the saved file before retrying.".into());
+        }
+        self.locked=false;
+        // A reused alias or a lost route must not select a different target.
+        let had_selection=self.selected.is_some();
+        self.selected=self.selected.take().filter(|alias| {
+            let old=self.book.devices.iter().find(|d|&d.alias==alias);
+            let new=book.devices.iter().find(|d|&d.alias==alias);
+            old.zip(new).is_some_and(|(old,new)| {
+                let route=connection_route(&self.routes,old);
+                connection_route(&self.routes,new)==route && old.address_source(route)==new.address_source(route)
+                    && endpoint(old,route)==endpoint(new,route)
+            })
+        });
         self.book=book;
         self.revision=revision;
         self.inventory_conflict=false;
-        self.routes.clear();
+        self.routes.retain(|alias,_|Some(alias)==self.selected.as_ref());
         self.setup=None; // Recheck the endpoint against the current inventory before key setup.
         theme::apply(ctx,&self.book.theme);
+        if had_selection && self.selected.is_none() {
+            return Ok("Inventory reloaded. The selected destination changed or was removed. Review the device list.".into());
+        }
         Ok("Saved inventory reloaded. Open drafts and CSV reviews are still available.".into())
     }
     fn apply_theme(&mut self, ctx:&egui::Context, id:String) {
@@ -150,166 +185,42 @@ impl App {
         let r=self.replace(b).map(|_| {theme::apply(ctx,&id); "Theme applied.".into()});
         self.report(r);
     }
-    fn open_editor(&mut self, device:Device, original:Option<Device>) {
-        self.editor=Some(Edit{port:device.port.to_string(),device,original});
+    fn reveal_device(&mut self, device:&Device) {
+        self.selected=Some(device.alias.clone());
+        if !device.matches(&self.query) {self.query.clear();}
+        self.reveal_selection=true;
     }
-    fn sidebar(&mut self, context:&egui::Context) {
-        egui::SidePanel::left("devices")
-            .default_width(318.).width_range(230.0..=400.0).show(context,|ui|{
-                ui.spacing_mut().item_spacing = egui::vec2(8., 7.);
-                ui.heading("Devices");
-                ui.add_sized([ui.available_width(),33.],TextEdit::singleline(&mut self.query).hint_text("Search devices, addresses, or tags"));
-                ui.add_space(8.);
-                ui.horizontal_wrapped(|ui|{
-                    if theme::primary_button(ui,"+ Add device",!self.locked,egui::vec2(116.,32.)).clicked() {self.open_editor(Device::default(),None);}
-                    if ui.add_enabled(!self.locked,egui::Button::new("Import CSV").min_size(egui::vec2(88.,32.))).clicked() {self.show_import=true;self.review=None;}
-                });
-                ui.horizontal_wrapped(|ui| { if ui.add_enabled(!self.locked,egui::Button::new("Find on Tailscale").min_size(egui::vec2(124.,30.))).clicked(){
-                    self.show_discovery=true;
-                    if self.path.is_none() && !self.rehearsal_loaded {
-            let bytes=br#"{"BackendState":"Running","Peer":{"a":{"ID":"pve","DNSName":"proxmox-mini.example.","HostName":"Proxmox Mini","TailscaleIPs":["100.64.0.2"],"Online":true},"b":{"ID":"fixture","DNSName":"backup-box.example.","HostName":"Backup Box","TailscaleIPs":["100.64.0.3"]}}}"#;
-            if let Ok(rows)=discovery::parse(bytes){
-                self.discovery_rows=rows.into_iter().map(|s|{
-                    let row=Device{alias:s.alias.clone(),name:s.name.clone(),tailscale:s.address.clone(),..Device::default()};
-                    (s,row,String::from("22"),false)
-                }).collect();
-                self.discovery_hint="Showing synthetic sample peers.".into();
-                self.rehearsal_loaded=true;
-            }
-                    }
-                }
-                if ui.add_enabled(!self.locked,egui::Button::new("Find on LAN").min_size(egui::vec2(95.,30.))).clicked(){self.lan.show(self.path.is_none());} }); ui.separator();
-                let shown: Vec<_> = self.book.devices.iter().filter(|d|d.matches(&self.query)).collect();
-                ui.add_space(9.);
-                ScrollArea::vertical().id_salt("device-list").show(ui,|ui|{
-                    if shown.is_empty() {
-                        ui.weak(if self.book.devices.is_empty() {"No devices yet. Add one or import your connect list."} else {"No matching devices."});
-                    }
-                    for d in shown {
-                        ui.horizontal(|ui|{
-                            device_art::illustration(ui, d.kind, 33.);
-                            ui.vertical(|ui| {
-                                if ui.add(egui::Button::selectable(self.selected.as_deref()==Some(&d.alias), d.title()).min_size(egui::vec2(112.,28.)).wrap_mode(egui::TextWrapMode::Truncate)).on_hover_text(d.title()).clicked() {
-                                    self.selected=Some(d.alias.clone());
-                                }
-                                let caption=if d.tags.is_empty() { format!("{} | {}", d.kind.label(), d.alias) } else { format!("{} | {}", d.kind.label(), d.tags) }; ui.add(egui::Label::new(RichText::new(&caption).weak()).truncate()).on_hover_text(caption);
-                            });
-                        });
-                        ui.add_space(4.);
-                    }
-                });
-            });
-    }
-    fn details(&mut self, ctx:&egui::Context) {
-        egui::CentralPanel::default().show(ctx,|ui| {
-            ui.add_space(8.);
-            let Some(d)=self.book.devices.iter().find(|d|Some(d.alias.as_str())==self.selected.as_deref()).cloned() else {
-                ui.heading("Your connections, in one place");
-                ui.weak("Save a device or import an existing hosts.csv. Nothing connects until you ask.");
-                ui.add_space(12.);
-                if let Some(p)=&self.path {ui.collapsing("Inventory storage",|ui|{ui.monospace(p.display().to_string());});}
-                return;
+    fn device_actions(&mut self,ui:&mut egui::Ui){
+        ui.horizontal_wrapped(|ui|{
+            let add=if self.book.devices.is_empty() && self.last_removed.is_none(){
+                theme::primary_button(ui,"+ Add device",!self.locked,egui::vec2(158.,38.))
+            } else {
+                ui.add_enabled(!self.locked,egui::Button::new("+ Add device").min_size(egui::vec2(116.,32.)))
             };
-            ScrollArea::vertical().show(ui,|ui|{
-                ui.spacing_mut().item_spacing = egui::vec2(10., 9.);
-                ui.horizontal_wrapped(|ui| {
-                    device_art::illustration(ui,d.kind,86.);
-                    ui.vertical(|ui| {
-                        ui.weak(d.kind.label());
-                        ui.add(egui::Label::new(RichText::new(d.title()).size(25.).strong()).wrap());
-                        if !d.tags.is_empty() {ui.weak(&d.tags);}
-                    });
-                });
-                ui.add_space(9.);
-                let available=connection_routes(&d);
-                let mut route=connection_route(&self.routes,&d);
-                ui.horizontal_wrapped(|ui| {
-                    if ui.add_enabled(!self.locked,egui::Button::new("Edit device").min_size(egui::vec2(88.,31.))).clicked() {self.open_editor(d.clone(),Some(d.clone()));}
-                    let busy=self.terminal.refers_to(&d);
-                    if ui.add_enabled(!self.locked && !busy,egui::Button::new("Remove device").min_size(egui::vec2(108.,31.)))
-                        .on_disabled_hover_text("Disconnect this device's embedded SSH session before removing it.").clicked(){
-                        self.removing=Some(d.clone());
-                    }
-                });
-                ui.separator();
-                egui::Grid::new("details").spacing([18.,8.]).num_columns(2).show(ui,|ui| {
-                    let port=d.port.to_string();
-                    for (label,value) in [("Alias", d.alias.as_str()),("SSH username",d.user.as_str()),("Port",port.as_str()),("LAN address",d.lan.as_str()),("Tailscale address",d.tailscale.as_str())] {
-                        ui.weak(label);ui.monospace(if value.is_empty() {"Not set"}else{value});ui.end_row();
-                    }
-                });
-                if !d.notes.is_empty() {ui.add_space(10.);ui.label(RichText::new("Notes").strong());ui.label(&d.notes);}
-                ui.add_space(12.);
-                if d.ssh_args(route).is_ok(){
-                    ui.horizontal_wrapped(|ui| {
-                        ui.strong("Connect to");
-                        if available.len()>1 {
-                            let previous=route;
-                            ComboBox::from_id_salt(("device-route",&d.alias)).selected_text("Change route").show_ui(ui,|ui|{
-                                for candidate in &available {
-                                    ui.selectable_value(&mut route,*candidate,format!("{} · {}",candidate.label(),endpoint(&d,*candidate)));
-                                }
-                            });
-                            if route!=previous {
-                                if route==Route::Saved {self.routes.remove(&d.alias);}
-                                else {self.routes.insert(d.alias.clone(),(route,d.address(route).to_owned()));}
-                            }
-                        }
-                        ui.label(RichText::new(format!("{} · {}",endpoint(&d,route),route.label())).monospace());
-                    });
-                }
-                if let Ok(command)=d.ssh(route) {
-                    ui.label(RichText::new(command.clone()).monospace());
-                    ui.add_space(5.);
-                    ui.horizontal_wrapped(|ui|{
-                        let live=self.path.is_some() && !self.locked && self.terminal.can_offer_new_tab(&d,route);
-                        let (connect,options)=if live {
-                            let (main,options)=theme::connect_split(ui);
-                            (main,Some(options))
-                        } else {
-                            (theme::primary_button(ui,if self.path.is_some() {"Connect"} else {"Preview terminal"},!self.locked,egui::vec2(110.,33.)),None)
-                        };
-                        if connect.on_hover_text("Use an already verified SSH host. First connection or changed identity? See Verify this server.").clicked() {
-                            self.terminal.start(&d,route,self.path.is_none());
-                        }
-                        if let Some(options)=options{
-                            egui::Popup::menu(&options).show(|ui|{
-                                let space=self.terminal.has_tab_space();
-                                if ui.add_enabled(space,egui::Button::new("Open new SSH tab")).clicked(){
-                                    self.terminal.start_new_tab(&d,route);
-                                    ui.close();
-                                }
-                                if !space{ui.weak("Close a tab to open another session.");}
-                            });
-                        }
-                        if ui.add_enabled(self.path.is_some(),egui::Button::new("Open in external terminal").min_size(egui::vec2(156.,33.)))
-                            .on_hover_text("Use OpenSSH in a separate window. Verify the fingerprint before accepting a first-time host.").clicked() {
-                            self.report(external_terminal::open(&d,route).map(|_|"External terminal launch requested. Follow the prompts there.".into()));
-                        }
-                        if ui.add_enabled(self.path.is_some() && !self.locked,egui::Button::new("Set up SSH").min_size(egui::vec2(97.,33.))).clicked(){
-                            self.setup=Some(ssh_setup::Setup::new(d.clone(),route));
-                        }
-
-                        if ui.add(egui::Button::new("Copy command").min_size(egui::vec2(105.,32.))).clicked() {
-                            ctx.copy_text(command.clone());self.report(Ok("SSH command copied.".into()));
-                        }
-                        if ui.add(egui::Button::new("Copy details").min_size(egui::vec2(90.,32.))).clicked() {
-                            ctx.copy_text(format!("Device: {}\nAlias: {}\nHost: {}\nSSH username: {}\nPort: {}\nRoute: {}",
-                              d.title(),d.alias,d.address(route),d.user,d.port,route.label()));
-                            self.report(Ok("Connection details copied.".into()));
-                        }
-                    });
-                    if self.path.is_some(){
-                        ui.collapsing("Verify this server", |ui| {
-                            ssh_setup::verification_guidance(ui);
-                            if ui.button("Open in external terminal").clicked(){
-                                self.report(external_terminal::open(&d,route).map(|_|"External terminal launch requested. Verify the server identity there.".into()));
-                            }
-                        });
-                    }
-                }
-            });
+            if add.clicked(){self.open_editor(Device::default(),None);}
+            if ui.add_enabled(!self.locked,egui::Button::new("Import CSV").min_size(egui::vec2(88.,32.))).clicked() {self.show_import=true;self.review=None;}
         });
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(!self.locked,egui::Button::new("Find on Tailscale").min_size(egui::vec2(124.,30.))).clicked(){
+                self.show_discovery=true;
+                if self.path.is_none() && !self.rehearsal_loaded {
+                    let bytes=br#"{"BackendState":"Running","Peer":{"a":{"ID":"pve","DNSName":"proxmox-mini.example.","HostName":"Proxmox Mini","TailscaleIPs":["100.64.0.2"],"Online":true},"b":{"ID":"fixture","DNSName":"backup-box.example.","HostName":"Backup Box","TailscaleIPs":["100.64.0.3"]}}}"#;
+                    if let Ok(rows)=discovery::parse(bytes){
+                        self.discovery_rows=rows.into_iter().map(|s|{
+                            let row=Device{alias:s.alias.clone(),name:s.name.clone(),tailscale:s.address.clone(),..Device::default()};
+                            (s,row,String::from("22"),false)
+                        }).collect();
+                        self.discovery_hint="Showing synthetic sample peers.".into();
+                        self.rehearsal_loaded=true;
+                    }
+                }
+            }
+            if ui.add_enabled(!self.locked,egui::Button::new("Find on LAN").min_size(egui::vec2(95.,30.))).clicked(){self.lan.show(self.path.is_none());}
+        });
+    }
+    fn selected_device(&self)->Option<&Device>{
+        let alias=self.selected.as_ref()?;
+        self.book.devices.iter().find(|d|&d.alias==alias)
     }
     fn remove_dialog(&mut self,ctx:&egui::Context){
         let Some(expected)=self.removing.take() else{return;};
@@ -337,7 +248,7 @@ impl App {
                 Ok(removed)=>{
                     self.routes.remove(&expected.alias);
                     if self.selected.as_deref()==Some(&expected.alias){
-                        self.selected=self.book.devices.get(removed.0.min(self.book.devices.len().saturating_sub(1))).map(|d|d.alias.clone());
+                        self.selected=None;
                     }
                     if self.editor.as_ref().is_some_and(|edit|edit.original.as_ref().is_some_and(|original|original.alias==expected.alias)){self.editor=None;}
                     if self.setup.as_ref().is_some_and(|setup|setup.refers_to(&expected)){self.setup=None;}
@@ -357,64 +268,13 @@ impl App {
         match result {
             Ok(())=>{
                 self.last_removed=None;
-                self.selected=Some(device.alias.clone());
+                self.reveal_device(&device);
                 self.report(Ok(format!("Restored {}.",device.title())));
             }
             Err(error)=>self.report(Err(error)),
         }
     }
 
-    fn edit_window(&mut self, ctx:&egui::Context) {
-        let Some(mut edit)=self.editor.take() else {return;};
-        let mut open=true;let mut save=false;let mut cancel=false;
-        egui::Window::new(if edit.original.is_some(){"Edit device"}else{"Add device"})
-            .open(&mut open).default_width(460.).show(ctx,|ui|{
-                egui::Grid::new("edit-form").num_columns(2).spacing([12.,7.]).show(ui,|ui|{
-                    ui.label("Device type"); ComboBox::from_id_salt("device-kind").selected_text(edit.device.kind.label()).show_ui(ui, |ui| {for kind in DeviceKind::ALL {ui.selectable_value(&mut edit.device.kind,kind,kind.label());}}); ui.end_row();
-                    for (label, field) in [("Display name",&mut edit.device.name),("Short alias *",&mut edit.device.alias),("Saved host",&mut edit.device.host),("LAN address",&mut edit.device.lan),("Tailscale name/IP",&mut edit.device.tailscale),("SSH username *",&mut edit.device.user),("SSH port *",&mut edit.port),("Tags",&mut edit.device.tags)] {
-                        ui.label(label);ui.add(TextEdit::singleline(field).desired_width(285.));ui.end_row();
-                    }
-                });
-                ui.weak("Set at least one address. The saved host is used first by default.");
-                ui.label("Notes");
-                ui.add(TextEdit::multiline(&mut edit.device.notes).desired_rows(3).desired_width(f32::INFINITY));
-                if let Some(e)=&self.error {ui.colored_label(theme::roles(ctx).error,e);}
-                ui.horizontal(|ui|{save=ui.button("Save device").clicked();cancel=ui.button("Cancel").clicked();});
-            });
-        if save {
-            for s in [&mut edit.device.alias,&mut edit.device.name,&mut edit.device.host,&mut edit.device.lan,&mut edit.device.tailscale,&mut edit.device.user,&mut edit.device.tags] {
-                *s=s.trim().into();
-            }
-            let result=(|| {
-                edit.device.port=edit.port.trim().parse().map_err(|_|"SSH port must be 1–65535.")?;
-                edit.device.validate()?;
-                if let Some(original)=&edit.original && !self.book.devices.contains(original) {
-                    return Err("This device changed while you were editing. Your draft is still open. Copy any edits you want to keep before starting a new edit.".into());
-                }
-                if self.book.devices.iter().any(|d| Some(d)!=edit.original.as_ref() && d.alias.eq_ignore_ascii_case(&edit.device.alias)) { return Err("That alias already belongs to a device.".into()); }
-                let mut b=self.book.clone();
-                let mut changed_destination=false;
-                if let Some(original)=&edit.original {
-                    let entry=b.devices.iter_mut().find(|d|&**d==original).ok_or("The original device is no longer available.")?;
-                    changed_destination=(&entry.alias,&entry.host,&entry.lan,&entry.tailscale,&entry.user,entry.port)!=
-                        (&edit.device.alias,&edit.device.host,&edit.device.lan,&edit.device.tailscale,&edit.device.user,edit.device.port);
-                    *entry=edit.device.clone();
-                }
-                else {b.devices.push(edit.device.clone());}
-                self.replace(b)?;
-                if let Some(old)=&edit.original {
-                    if changed_destination {
-                        self.routes.remove(&old.alias);
-                    }
-                }
-                self.selected=Some(edit.device.alias.clone());
-                Ok("Device saved.".into())
-            })();
-            let keep=result.is_err();
-            self.report(result);
-            if keep {self.editor=Some(edit);}
-        } else if open && !cancel {self.editor=Some(edit);}
-    }
     fn import_window(&mut self, ctx:&egui::Context) {
         if let Some(picker)=&self.import_picker {
             match picker.try_recv() {
@@ -604,45 +464,9 @@ impl App {
 }
 impl eframe::App for App {
     fn update(&mut self,ctx:&egui::Context,_frame:&mut eframe::Frame) {
-        egui::TopBottomPanel::top("top").show(ctx,|ui|{
-            ui.horizontal_wrapped(|ui| {
-                ui.add_space(5.);
-                ui.horizontal(|ui| {
-                    if let Some(icon)=&self.header_icon {
-                        ui.add(egui::Image::new((icon.id(),egui::vec2(38.,38.))).alt_text("DrakOps dragon icon"));
-                    }
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new("DrakOps").size(25.).strong());
-                        ui.weak(SUBTITLE);
-                    });
-                });
-                ui.separator();
-                ui.menu_button("Settings", |ui| {
-                    let mut enabled=self.book.copy_on_select;
-                    if ui.checkbox(&mut enabled,"Copy on select (terminal)").on_hover_text("Copy highlighted terminal text on mouse release.").changed(){
-                        let mut book=self.book.clone();book.copy_on_select=enabled;
-                        let result=self.replace(book).map(|_|"Terminal copy preference saved.".into());self.report(result);
-                    }
-                    ui.separator();
-                    if ui.button("About").clicked(){
-                        self.show_about=true;
-                        ui.close();
-                    }
-                });
-                ui.label("Theme");
-                let mut selected=self.book.theme.clone();
-                ComboBox::from_id_salt("theme").width(152.).selected_text(&theme::find(&selected).name).show_ui(ui,|ui|{
-                    for (i,t) in theme::inventory().iter().enumerate(){
-                        if i==0 || theme::inventory()[i-1].group!=t.group{ui.weak(&t.group);}
-                        ui.selectable_value(&mut selected,t.id.clone(),&t.name);
-                    }
-                });
-                if selected!=self.book.theme{self.apply_theme(ctx,selected);}
-                if self.path.is_none() && !self.locked{ui.weak("Sample profile");}
-            });
-        });
+        self.header(ctx);
         egui::TopBottomPanel::bottom("status").show(ctx,|ui| {
-            if self.inventory_conflict {
+            if self.inventory_conflict && self.editor.is_none() {
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(theme::roles(ctx).error,SaveError::Conflict.to_string());
                     if ui.button("Reload saved inventory").clicked(){
@@ -651,14 +475,26 @@ impl eframe::App for App {
                     }
                 });
             }
-            if let Some(e)=&self.error{ui.colored_label(theme::roles(ctx).error,e);}
+            if self.locked {ui.weak("Inventory unavailable · Saving disabled");}
+            else if let Some(e)=&self.error {ui.colored_label(theme::roles(ctx).error,e);}
             else if self.status.is_empty(){ui.weak("Local inventory · No keys or passwords stored");}
             else {ui.label(&self.status);}
-            if self.last_removed.is_some() && ui.button("Undo last device removal").clicked(){self.undo_remove();}
+            if !self.book.devices.is_empty() && self.last_removed.is_some() && ui.button("Undo last device removal").clicked(){self.undo_remove();}
         });
-        self.terminal_panel(ctx,_frame); self.sidebar(ctx);self.details(ctx); if let Some(setup)=self.setup.take(){
-            self.setup=setup.show(ctx,&mut self.key_install_attempts,&mut self.terminal,self.path.is_some() && !self.locked);
-        }self.edit_window(ctx);self.import_window(ctx);self.discovery_window(ctx);self.lan_window(ctx);self.remove_dialog(ctx);
+        self.terminal_panel(ctx,_frame);
+        if !self.book.devices.is_empty() {self.sidebar(ctx);}
+        self.details(ctx);
+        if let Some(setup) = self.setup.take() {
+            let target_visible = setup_matches_search(&setup, &self.book, self.selected.as_deref(), &self.query);
+            let same_target = self.selected_device().is_some_and(|d| setup.matches_target(d, connection_route(&self.routes, d)));
+            if same_target && (target_visible || setup.can_pause()) {
+                self.setup = setup.show(ctx, &mut self.key_install_attempts, &mut self.terminal,
+                    self.path.is_some() && !self.locked, target_visible);
+            } else {
+                self.status="SSH setup closed because the selection changed. Check any external terminal before restarting setup.".into();
+            }
+        }
+        self.edit_window(ctx);self.import_window(ctx);self.discovery_window(ctx);self.lan_window(ctx);self.remove_dialog(ctx);
         if self.show_about {
             let mut open=self.show_about;
             egui::Window::new("About DrakOps").open(&mut open).resizable(false).collapsible(false)
@@ -700,7 +536,8 @@ fn windows_graphics(options:&mut eframe::NativeOptions,software_only:bool,diagno
 }
 
 fn main()->eframe::Result {
-    let demo=std::env::args().any(|arg|arg=="--demo");
+    let empty_demo=std::env::args().any(|arg|arg=="--demo-empty");
+    let demo=empty_demo || std::env::args().any(|arg|arg=="--demo");
     let demo_terminal=demo && std::env::args().any(|arg|arg=="--demo-terminal");
     let mut viewport=egui::ViewportBuilder::default().with_inner_size([1100.,720.]).with_min_inner_size([675.,460.]);
     if let Ok(icon)=eframe::icon_data::from_png_bytes(include_bytes!("../assets/brand/drakops.png")){
@@ -715,11 +552,82 @@ fn main()->eframe::Result {
         windows_graphics(&mut options,software_only,diagnostics);
         options
     };
-    eframe::run_native(TITLE,options,Box::new(move |cc|{let mut app=App::new(cc,demo); if demo_terminal {let device=app.book.devices[0].clone();app.terminal.start(&device,Route::Saved,true);} Ok(Box::new(app))}))
+    eframe::run_native(TITLE,options,Box::new(move |cc|{
+        let mut app=App::new(cc,demo);
+        if empty_demo {
+            app.book=Book::default();
+            app.selected=None;
+        } else if demo_terminal && let Some(device)=app.book.devices.first() {
+            app.terminal.start(device,Route::Saved,true);
+        }
+        Ok(Box::new(app))
+    }))
 }
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn device_search_never_retargets_or_forgets_a_hidden_selection() {
+        let book = demo_book();
+        let selected = Some("fedora");
+        let mut query = String::from("  PvE  ");
+        assert_eq!(book.devices.iter().filter(|d| d.matches(&query)).count(), 1);
+        assert_eq!(visible_selection(&book, selected, &query), None);
+        assert_eq!(visible_selection(&book, Some("pve"), &query), Some(&book.devices[1]));
+        assert_eq!(visible_selection(&book, selected, "no matches"), None);
+        query.clear();
+        assert_eq!(visible_selection(&book, selected, &query), Some(&book.devices[0]));
+    }
+
+    #[test]
+    fn device_search_rechecks_current_inventory_without_selecting_a_neighbor() {
+        let mut book = demo_book();
+        let selected = Some("fedora");
+        assert!(visible_selection(&book, selected, "WORKSTATIONS").is_some());
+        assert!(visible_selection(&book, selected, "192.0.2.16").is_some());
+        book.devices[0].tags.clear();
+        assert!(visible_selection(&book, selected, "WORKSTATIONS").is_none());
+        book.devices.remove(0);
+        assert!(visible_selection(&book, selected, "").is_none());
+        assert!(visible_selection(&book, None, "pve").is_none());
+        assert!(visible_selection(&Book::default(), selected, "").is_none());
+    }
+
+    #[test]
+    fn device_search_pauses_setup_for_the_old_target_without_redirecting_it() {
+        let book = demo_book();
+        let setup = ssh_setup::Setup::new(book.devices[0].clone(), Route::Lan);
+        assert!(!setup_matches_search(&setup, &book, Some("fedora"), "pve"));
+        assert!(!setup_matches_search(&setup, &book, Some("pve"), "pve"));
+        assert!(setup_matches_search(&setup, &book, Some("fedora"), "framework"));
+        assert!(setup_matches_search(&setup, &book, Some("fedora"), ""));
+        assert!(setup.refers_to(&book.devices[0]));
+    }
+
+    #[test]
+    fn connection_header_names_the_address_source_without_changing_ssh_targets() {
+        let mut d = Device {
+            alias: "lab".into(), user: "alex".into(), port: 2222,
+            lan: "2001:db8::8".into(), ..Default::default()
+        };
+        assert_eq!(d.address_source(Route::Saved), "LAN (default)");
+        assert_eq!(endpoint(&d, Route::Saved), "alex@[2001:db8::8]:2222");
+        assert_eq!(d.ssh(Route::Saved), d.ssh(Route::Lan));
+        d.tailscale = "lab.example".into();
+        assert_eq!(d.address_source(Route::Saved), "Tailscale (default)");
+        assert_eq!(d.address_source(Route::Lan), "LAN");
+        assert_eq!(endpoint(&d, Route::Saved), "alex@lab.example:2222");
+        assert_eq!(d.ssh(Route::Saved), d.ssh(Route::Tailscale));
+        assert_eq!(connection_routes(&d), vec![Route::Saved, Route::Lan]);
+        d.host = "saved.example".into();
+        assert_eq!(d.address_source(Route::Saved), "Saved host");
+        assert_eq!(d.address_source(Route::Tailscale), "Tailscale");
+        assert_eq!(d.ssh(Route::Saved).unwrap(), "ssh -l alex -p 2222 -- saved.example");
+        d.host = d.tailscale.clone();
+        assert_eq!(d.address_source(Route::Saved), "Saved host");
+        assert_eq!(connection_routes(&d), vec![Route::Saved, Route::Lan]);
+    }
+
     #[test] fn brand_icon_decodes_at_expected_size(){
         let icon=eframe::icon_data::from_png_bytes(include_bytes!("../assets/brand/drakops.png")).unwrap();
         assert_eq!((icon.width,icon.height),(256,256));
@@ -795,3 +703,6 @@ fn explicit_route_does_not_follow_other_devices() {
     let changed=Device{lan:"192.0.2.4".into(),..dev};
     assert_eq!(connection_route(&routes,&changed),Route::Saved);
 }
+
+#[cfg(test)]
+mod workflow_tests;

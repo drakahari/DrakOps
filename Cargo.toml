@@ -1,6 +1,6 @@
 [package]
 name = "homeops"
-version = "0.1.0-rc.5+paste.1"
+version = "0.1.0-rc.5-linux.ssh.3"
 edition = "2024"
 publish = false
 
@@ -27,6 +27,7 @@ libc = "0.2"
 eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 
 [target.'cfg(windows)'.dependencies]
+arboard = { version = "=3.7.0", default-features = false }
 eframe = { version = "0.33", default-features = false, features = ["default_fonts", "wgpu"] }
 wgpu = { version = "=27.0.1", default-features = false, features = ["dx12"] }
 

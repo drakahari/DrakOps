@@ -3,6 +3,8 @@ use crate::{book::{Device, Route}, external_terminal, egui};
 use std::{collections::HashSet,fs::{self,File}, io::{Read,Write}, path::{Path,PathBuf}, process::{Command,Stdio}, sync::mpsc, time::Duration};
 
 const MAX_PUBLIC_BYTES:u64=16*1024;
+// An interactive local command only: no destination, output path, or passphrase in the clipboard.
+const CREATE_KEY_COMMAND:&str="ssh-keygen -t ed25519";
 
 pub(super) fn verification_guidance(ui:&mut egui::Ui){
     ui.label("Already verified? Use Connect.");
@@ -251,6 +253,7 @@ pub(super) struct Setup {
     device:Device, route:Route, key:String, consent:bool, root_consent:bool, standard_install_consent:bool,
     status:String,
     reviewing:bool,
+    creation_copied:bool,
     trust: LaunchFeedback,
     install: LaunchFeedback,
     key_check: Option<Result<ReviewedKey,String>>,
@@ -258,9 +261,18 @@ pub(super) struct Setup {
 }
 impl Setup {
     pub(super) fn new(device:Device,route:Route)->Self{
-        Self{device,route,key:String::new(),consent:false,root_consent:false,standard_install_consent:false,status:String::new(),reviewing:false,trust:Default::default(),install:Default::default(),key_check:None,picker:None}
+        Self{device,route,key:String::new(),consent:false,root_consent:false,standard_install_consent:false,status:String::new(),reviewing:false,creation_copied:false,trust:Default::default(),install:Default::default(),key_check:None,picker:None}
     }
     pub(super) fn refers_to(&self,d:&Device)->bool{self.device.alias.eq_ignore_ascii_case(&d.alias)}
+    pub(super) fn matches_target(&self,d:&Device,route:Route)->bool{
+        self.device.alias==d.alias && self.route==route && self.device.user==d.user
+            && self.device.address_source(route)==d.address_source(route)
+            && self.device.port==d.port && self.device.address(route)==d.address(route)
+    }
+    // A filtered draft may resume, but an interrupted review must start over.
+    pub(super) fn can_pause(&self)->bool {
+        !self.reviewing && !self.consent && !self.root_consent && !self.standard_install_consent
+    }
     fn reset_approval(&mut self){
         self.consent=false;
         self.root_consent=false;
@@ -309,6 +321,22 @@ impl Setup {
         }
     }
 
+    fn creation_help(&mut self,ui:&mut egui::Ui,enabled:bool){
+        ui.collapsing("I don’t have a key yet", |ui| {
+            ui.label("Run this in a local terminal on this computer, not in an SSH tab.");
+            ui.monospace(CREATE_KEY_COMMAND);
+            ui.label("At the save prompt, accept the default only if neither it nor its .pub file exists. If asked to overwrite, answer no. A different filename must be selected in your OpenSSH settings before Connect can use it.");
+            ui.label("Use a passphrase. Back here, choose the new .pub file. Keep the private key on this computer.");
+            if ui.add_enabled(enabled,egui::Button::new("Copy local command")).clicked(){
+                ui.ctx().copy_text(CREATE_KEY_COMMAND.to_owned());
+                self.creation_copied=true;
+            }
+            if self.creation_copied {
+                wizard_secondary(ui,"Copy requested. Run it in a local terminal when ready. DrakOps has not run it.");
+            }
+        });
+    }
+
     fn other_ways(&mut self,ui:&mut egui::Ui,enabled:bool,manual:bool,allow_copy:bool){
         ui.collapsing("Other ways to set up", |ui| {
             ui.strong("Verify this server");
@@ -323,7 +351,10 @@ impl Setup {
         });
     }
 
-    pub(super) fn show(mut self,ctx:&egui::Context,attempts:&mut InstallAttempts,terminal:&mut crate::terminal_ui::TerminalUi,connection_allowed:bool)->Option<Self>{
+    pub(super) fn show(
+        mut self, ctx: &egui::Context, attempts: &mut InstallAttempts,
+        terminal: &mut crate::terminal_ui::TerminalUi, connection_allowed: bool, target_visible: bool,
+    ) -> Option<Self> {
         if let Some(picker)=&self.picker {
             match picker.try_recv(){
                 Ok(choice)=>{self.picker=None;if choice.is_some(){self.choose_key(choice);self.review_selected();}}
@@ -342,6 +373,11 @@ impl Setup {
         wizard_window(ctx,&mut open).show(ctx,|ui|{
             wizard_style(ui);
                 let name=if self.device.name.is_empty(){&self.device.alias}else{&self.device.name};
+                if !target_visible {
+                    ui.heading("SSH setup paused");
+                    ui.label(format!("Select {name} or clear the device search to resume setup for {}.", self.device.alias));
+                    return;
+                }
                 wizard_secondary(ui,if self.reviewing{"STEP 2 OF 2"}else{"STEP 1 OF 2"});
                 ui.heading(if self.reviewing{"Review and install"}else{"Choose your SSH key"});
                 wizard_secondary(ui,&format!("{name} · {}",self.device.user));
@@ -352,11 +388,11 @@ impl Setup {
                 ui.separator();
 
                 if !self.reviewing {
-                    ui.label("Only needed if this computer asks for a server password.");
+                    ui.label("Use this to set up OpenSSH key login instead of entering the server account password.");
                     let home=directories::BaseDirs::new();
                     let start=home.as_ref().map(|d|default_key_directory(d.home_dir()));
                     let suggested=home.as_ref().and_then(|d|recommended_key(d.home_dir()));
-                    if let Some(path)=suggested {
+                    if let Some(path)=&suggested {
                         let label=path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
                         if wizard_action(ui,"Use my SSH key",can_edit).clicked(){
                             self.choose_key(Some(path.clone()));
@@ -364,13 +400,16 @@ impl Setup {
                         }
                         ui.weak(label);
                     } else {
-                        if wizard_action(ui,"Choose SSH key",can_edit).clicked(){
+                        ui.strong("No suggested public key found");
+                        ui.label("DrakOps checked the usual filenames. You can still choose an existing .pub file, or create a key below.");
+                        if wizard_action(ui,"Choose a .pub file",can_edit).clicked(){
                             self.open_picker(start.clone());
                         }
-                        ui.weak("Choose a public key file ending in .pub.");
+                        self.creation_help(ui,can_edit);
                     }
-                    ui.collapsing("Choose a different key", |ui|{
-                        if ui.add_enabled(can_edit,egui::Button::new("Browse for a .pub file")).clicked(){self.open_picker(start.clone());}
+                    let alternate_label=if suggested.is_some(){"Choose a different key"}else{"Enter a .pub path instead"};
+                    ui.collapsing(alternate_label, |ui|{
+                        if suggested.is_some() && ui.add_enabled(can_edit,egui::Button::new("Browse for a .pub file")).clicked(){self.open_picker(start.clone());}
                         ui.add_enabled(can_edit,egui::TextEdit::singleline(&mut self.key).hint_text("Full path to a .pub file").desired_width(f32::INFINITY));
                         if ui.add_enabled(can_edit && !self.key.trim().is_empty(),egui::Button::new("Review this key")).clicked(){
                             self.check_key();
@@ -388,7 +427,7 @@ impl Setup {
                             ui.spacing_mut().item_spacing.y=5.;
                             ui.strong("Destination");
                             ui.label(crate::endpoint(&self.device,self.route));
-                            wizard_secondary(ui,&format!("{} route",self.route.label()));
+                            wizard_secondary(ui,&format!("Address source: {}", self.device.address_source(self.route)));
                             if let Some(Ok(key))=&self.key_check {
                                 ui.strong("Public key");
                                 let path=&key.source;
@@ -581,6 +620,19 @@ mod tests{
     }
 
     #[test]
+    fn custom_public_key_does_not_count_as_a_suggested_key(){
+        let tmp=tempfile::tempdir().unwrap();
+        let ssh=tmp.path().join(".ssh");
+        fs::create_dir(&ssh).unwrap();
+        let custom=ssh.join("fixture-custom.pub");
+        let line="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA fixture";
+        fs::write(&custom,line).unwrap();
+        assert!(recommended_key(tmp.path()).is_none());
+        assert_eq!(public_path(custom.to_str().unwrap()).unwrap().1,line);
+        assert_eq!(CREATE_KEY_COMMAND,"ssh-keygen -t ed25519");
+    }
+
+    #[test]
     fn standard_install_requires_separate_opt_in_but_manual_review_does_not(){
         let normal=target();
         assert!(installation_confirmed(&normal,true,false));
@@ -638,5 +690,48 @@ mod tests{
         assert!(!valid_public(&format!("{line}\n{line}")));
         assert!(!valid_public("-----BEGIN OPENSSH PRIVATE KEY-----"));
         assert!(!valid_public(&line.replace("ssh-ed25519 ","ssh-rsa ")));
+    }
+
+    #[test]
+    fn interrupted_setup_drops_approval_on_target_change() {
+        use eframe::App as _;
+        let ctx = egui::Context::default();
+        let mut app = crate::App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), true);
+        let original = app.book.devices[0].clone();
+        let review = || {
+            let mut setup = Setup::new(original.clone(), Route::Saved);
+            setup.reviewing = true;
+            setup.consent = true;
+            setup.standard_install_consent = true;
+            setup
+        };
+        let frame = |app: &mut crate::App| {
+            let _ = ctx.run(Default::default(), |ctx| app.update(ctx, &mut eframe::Frame::_new_kittest()));
+        };
+        app.setup = Some(review());
+        frame(&mut app);
+        assert!(app.setup.as_ref().unwrap().consent);
+        app.routes.insert(original.alias.clone(), (Route::Lan, original.lan.clone()));
+        frame(&mut app);
+        assert!(app.setup.is_none());
+        app.routes.clear();
+        for changed in [
+            Device { user: "sam".into(), ..original.clone() },
+            Device { port: 2202, ..original.clone() },
+            Device { host: "other.example".into(), ..original.clone() },
+        ] {
+            app.book.devices[0] = changed;
+            app.setup = Some(review());
+            frame(&mut app);
+            assert!(app.setup.is_none());
+        }
+        app.book.devices[0] = original.clone();
+        app.setup = Some(review());
+        app.query = "pve".into();
+        frame(&mut app);
+        assert!(app.setup.is_none());
+        app.query.clear();
+        frame(&mut app);
+        assert!(app.setup.is_none());
     }
 }

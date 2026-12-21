@@ -675,6 +675,7 @@ impl WgpuWinitRunning<'_> {
         };
 
         egui_winit.handle_platform_output(window, platform_output);
+        if viewport_id==egui::ViewportId::ROOT { super::drakops_clipboard_reply(egui_ctx,egui_winit); }
 
         let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
 
@@ -873,6 +874,21 @@ impl WgpuWinitRunning<'_> {
         let event_response = viewport_id
             .and_then(|viewport_id| {
                 let viewport = shared.viewports.get_mut(&viewport_id)?;
+              // Egui's native Paste event has no repeat flag. Ignore Windows
+              // auto-repeat for the explicit Ctrl+Shift+V paste chord here,
+              // before the integration reads and enqueues its clipboard text.
+              #[cfg(target_os = "windows")]
+              if let winit::event::WindowEvent::KeyboardInput { event: key, .. } = event
+                  && key.repeat
+                  && key.state.is_pressed()
+                  && matches!(&key.logical_key, winit::keyboard::Key::Character(c) if c.eq_ignore_ascii_case("v"))
+                  && viewport.egui_winit.as_ref().is_some_and(|state| {
+                      let m=state.egui_input().modifiers;
+                      m.ctrl && m.shift && !m.alt
+                  })
+              {
+                  return Some(egui_winit::EventResponse::default());
+              }
                 Some(integration.on_window_event(
                     viewport.window.as_deref()?,
                     viewport.egui_winit.as_mut()?,

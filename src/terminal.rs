@@ -426,6 +426,16 @@ pub(crate) mod tests {
         io::stdout().flush().unwrap();
         if line.trim() == "wait" { let _ = io::stdin().read_line(&mut line); }
     }
+    #[cfg(windows)]
+    pub(crate) fn windows_local_echo_fixture() -> Session {
+        let root=std::env::var_os("SystemRoot").unwrap();
+        let path=std::path::Path::new(&root).join("System32").join("cmd.exe");
+        let mut command=CommandBuilder::new(path);
+        command.args(["/D","/Q","/K","echo [drakops-qa-ready]"]);
+        command.env("DRAKOPS_LOCAL_PASTE_FIXTURE","only_local");
+        Session::spawn(command,24,80).unwrap()
+    }
+
     pub(crate) fn fixture() -> Session {
         let mut cmd = CommandBuilder::new(std::env::current_exe().unwrap());
         cmd.args(["--exact","terminal::tests::pty_fixture_child","--nocapture"]);

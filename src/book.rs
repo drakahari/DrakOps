@@ -28,6 +28,8 @@ impl DeviceKind {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Device {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
     pub alias: String,
     pub name: String,
     #[serde(default, skip_serializing_if = "kind_unspecified")]
@@ -43,7 +45,7 @@ pub struct Device {
 fn kind_unspecified(kind: &DeviceKind) -> bool { *kind == DeviceKind::Unspecified }
 impl Default for Device {
     fn default() -> Self {
-        Self { alias: String::new(), name: String::new(), kind: DeviceKind::Unspecified, host: String::new(),
+        Self { pinned: false, alias: String::new(), name: String::new(), kind: DeviceKind::Unspecified, host: String::new(),
             lan: String::new(), tailscale: String::new(), user: String::new(), port: 22,
             tags: String::new(), notes: String::new() }
     }
@@ -68,12 +70,23 @@ pub(crate) fn host_ok(s: &str) -> bool {
         }))
 }
 impl Device {
-    pub fn address(&self, route: Route) -> &str {
+    // Resolve the address and its source together. This describes the inventory
+    // field, not the network path OpenSSH will take.
+    fn address_and_source(&self, route: Route) -> (&str, &'static str) {
         match route {
-            Route::Saved => if !self.host.is_empty() { &self.host } else if !self.tailscale.is_empty() { &self.tailscale } else { &self.lan },
-            Route::Lan => &self.lan,
-            Route::Tailscale => &self.tailscale,
+            Route::Saved if !self.host.is_empty() => (&self.host, "Saved host"),
+            Route::Saved if !self.tailscale.is_empty() => (&self.tailscale, "Tailscale (default)"),
+            Route::Saved if !self.lan.is_empty() => (&self.lan, "LAN (default)"),
+            Route::Saved => ("", "Not set"),
+            Route::Lan => (&self.lan, route.label()),
+            Route::Tailscale => (&self.tailscale, route.label()),
         }
+    }
+    pub fn address(&self, route: Route) -> &str {
+        self.address_and_source(route).0
+    }
+    pub fn address_source(&self, route: Route) -> &'static str {
+        self.address_and_source(route).1
     }
     pub fn title(&self) -> &str {
         if self.name.is_empty() { &self.alias } else { &self.name }

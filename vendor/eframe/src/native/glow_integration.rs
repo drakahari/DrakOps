@@ -662,6 +662,7 @@ impl GlowWinitRunning<'_> {
         let egui_winit = viewport.egui_winit.as_mut().unwrap();
 
         egui_winit.handle_platform_output(&window, platform_output);
+        if viewport_id==egui::ViewportId::ROOT { super::drakops_clipboard_reply(&integration.egui_ctx,egui_winit); }
 
         let clipped_primitives = integration.egui_ctx.tessellate(shapes, pixels_per_point);
 

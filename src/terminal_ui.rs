@@ -185,11 +185,26 @@ pub(super) struct TerminalUi {
     label_origin: bool,
     deferred_copy: DeferredCopy,
     paste_draft: Option<PasteDraft>,
+    paste_menu: Option<egui::Pos2>,
+    // Visible terminal focus after one explicit Connect; distinct
+    // from keyboard capture so ordinary typing is never armed by connection.
+    connect_focus: Option<usize>,
+    paste_enter_guard: Option<usize>,
+    clipboard_ticket: u64,
+    clipboard_pending: Option<ClipboardPending>,
     close_app: bool,
     tabs: Vec<TerminalTab>,
     next_tab_id: usize,
+    strip_position: Option<(usize,f32)>,
     selected: usize,
     notice: String,
+}
+
+struct ClipboardPending {
+    ticket: u64,
+    tab: usize,
+    deadline: u64,
+    direct: bool,
 }
 
 #[derive(Default)]
@@ -207,6 +222,15 @@ struct TerminalTab {
     find: terminal_find::Find,
 }
 impl TerminalTab {
+    fn status(&self) -> String {
+        match self.session.as_ref().map(Session::state) {
+            Some(terminal::State::Failed(_)) => "Failed".into(),
+            Some(terminal::State::Running) => "Running".into(),
+            Some(state) => state.label(),
+            None if self.demo.is_some() => "Preview".into(),
+            None => "Failed".into(),
+        }
+    }
     fn active(&self)->bool {self.session.as_ref().is_some_and(|s|s.state().is_active())}
     fn running(&self)->bool {self.session.as_ref().is_some_and(|s|matches!(s.state(),terminal::State::Running))}
     fn refers_to(&self,device:&Device)->bool{
@@ -224,6 +248,10 @@ impl TerminalTab {
     fn stop(&mut self) {if let Some(s)=self.session.as_mut(){s.disconnect();}}
 }
 impl TerminalUi {
+    pub(super) fn local_shortcuts(&self) -> bool {
+        !self.capture && self.paste_menu.is_none() && self.paste_draft.is_none()
+            && !self.tabs.get(self.selected).is_some_and(|tab|tab.find.open)
+    }
     fn active(&self)->bool {self.tabs.iter().any(TerminalTab::active)}
     pub(super) fn refers_to(&self,device:&Device)->bool{
         self.tabs.iter().any(|t|t.active() && t.refers_to(device))
@@ -237,16 +265,19 @@ impl TerminalUi {
         if self.selected!=i {
             if let Some(old)=self.tabs.get_mut(self.selected){old.copied_until=None;}
             self.deferred_copy.clear();
-            self.paste_draft=None;
+            self.paste_menu=None;self.paste_draft=None;
+            self.connect_focus=None;self.paste_enter_guard=None;self.clipboard_pending=None;
             self.label_origin=false;
             self.capture=false;self.copy_mode=false;self.selected=i;
         }
+        self.strip_position=None;
         self.notice.clear();
     }
     fn remove(&mut self,i:usize){
         if i==self.selected {
             self.deferred_copy.clear();
-            self.paste_draft=None;
+            self.paste_menu=None;self.paste_draft=None;
+            self.connect_focus=None;self.paste_enter_guard=None;self.clipboard_pending=None;
             self.label_origin=false;
             self.selection_stamp=None;
             self.copy_mode=false;
@@ -259,7 +290,8 @@ impl TerminalUi {
     fn close_tab(&mut self,i:usize){
         if i==self.selected {
             self.capture=false;
-            self.paste_draft=None;
+            self.paste_menu=None;self.paste_draft=None;
+            self.connect_focus=None;self.paste_enter_guard=None;self.clipboard_pending=None;
         }
         if self.tabs[i].active(){
             self.tabs[i].closing=true;
@@ -281,8 +313,30 @@ impl TerminalUi {
         if self.tabs.get(self.selected).is_some_and(matches){Some(self.selected)}
         else {self.tabs.iter().position(matches)}
     }
-    pub(super) fn can_offer_new_tab(&self,device:&Device,route:Route)->bool{
-        self.matching_tab(device,route,false).is_some()
+    pub(super) fn matching_tab_info(&self,device:&Device,route:Route,demo:bool)->Option<(usize,&str)>{
+        let tab=&self.tabs[self.matching_tab(device,route,demo)?];
+        Some((tab.id,&tab.name))
+    }
+    // Returning can only reveal the reviewed tab, never spawn a replacement.
+    pub(super) fn return_to_tab(&mut self,device:&Device,route:Route,demo:bool,id:usize){
+        if let Some(i)=self.matching_tab(device,route,demo) && self.tabs[i].id==id {
+            self.show=true;
+            self.reset_input();
+            self.select(i);
+        } else {
+            self.notice = "That session ended. Choose Connect to start a new one.".into();
+        }
+    }
+    fn reset_input(&mut self){
+        self.capture=false;
+        self.copy_mode=false;
+        self.notice.clear();
+        self.selection_stamp=None;
+        self.drag_start=None;
+        self.paste_menu=None;self.paste_draft=None;
+        self.connect_focus=None;self.paste_enter_guard=None;self.clipboard_pending=None;
+        self.deferred_copy.clear();
+        self.label_origin=false;
     }
     pub(super) fn has_tab_space(&self)->bool{self.tabs.len()<MAX_TABS}
     pub(super) fn start(&mut self,device:&Device,route:Route,demo:bool){
@@ -305,14 +359,7 @@ impl TerminalUi {
             self.notice=format!("All {MAX_TABS} terminal tabs are in use. Close a tab before connecting.");
             return;
         }
-        self.capture=false;
-        self.copy_mode=false;
-        self.notice.clear();
-        self.selection_stamp=None;
-        self.drag_start=None;
-        self.paste_draft=None;
-        self.deferred_copy.clear();
-        self.label_origin=false;
+        self.reset_input();
         if let Some(i)=reuse{self.select(i);return;}
         let base=if device.name.is_empty(){&device.alias}else{&device.name};
         let title=self.unique_title(base,existing);
@@ -320,7 +367,7 @@ impl TerminalUi {
         let mut tab=TerminalTab {
             id:self.next_tab_id,
             name:title,
-            target:format!("{}  |  {}",crate::endpoint(device,route),route.label()),
+            target:format!("{}  |  {}",crate::endpoint(device,route),device.address_source(route)),
             destination:Some((device.clone(),route)),
             ..Default::default()
         };
@@ -336,6 +383,9 @@ impl TerminalUi {
         }
         let i=if let Some(i)=existing {self.tabs[i]=tab;i} else {self.tabs.push(tab);self.tabs.len()-1};
         self.select(i);
+        if self.tabs[i].active() {
+            self.connect_focus=Some(self.tabs[i].id);
+        }
     }
 }
 
@@ -495,6 +545,7 @@ fn selected_logical_copy(contents: &str, range: std::ops::Range<usize>) -> Strin
 
 const PASTE_LIMIT: usize = 4096;
 
+#[cfg(test)]
 fn paste_bytes(text:&str)->Result<Vec<u8>, &'static str>{
     let line=text.trim_end_matches(['\r','\n']);
     if line.is_empty(){return Err("The clipboard has no text to paste.");}
@@ -505,6 +556,69 @@ fn paste_bytes(text:&str)->Result<Vec<u8>, &'static str>{
     Ok(line.as_bytes().to_vec())
 }
 
+// Do not silently strip a trailing newline or normalize unsafe clipboard content
+// on Windows. The review must show a separate step for every payload with a line break.
+fn single_line_paste(text: &str) -> Result<Vec<u8>, &'static str> {
+    if text.is_empty() { return Err("The clipboard has no text to paste."); }
+    if text.len() > PASTE_LIMIT { return Err("Paste is limited to 4 KiB."); }
+    if text.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')) {
+        return Err("Only single-line text without control characters can be pasted. Nothing was sent.");
+    }
+    Ok(text.as_bytes().to_vec())
+}
+
+fn direct_paste(
+    data: Result<String, &'static str>, alternate: bool, bracketed: bool,
+    error: &mut String, draft: &mut Option<PasteDraft>, capture: &mut bool,
+) -> Vec<u8> {
+    let result = data.and_then(|text| {
+        if text.len() > PASTE_LIMIT { return Err("Paste is limited to 4 KiB."); }
+        if text.chars().any(|c| (c.is_control() && !matches!(c, '\r' | '\n')) || matches!(c, '\u{2028}' | '\u{2029}')) {
+            return Err("Paste contains unsafe control characters. Nothing was sent.");
+        }
+        if text.contains(['\r', '\n']) {
+            *capture = false;
+            *draft = Some(PasteDraft { text, first_frame: true });
+            return Ok(Vec::new());
+        }
+        if alternate && !bracketed { return Err("Direct paste is unavailable in this full-screen program. Use the toolbar Paste to review the text."); }
+        single_line_paste(&text).map(|bytes|if bracketed {bracket_paste(&bytes)} else {bytes})
+    });
+    match result {
+        Ok(bytes) => { error.clear(); bytes }
+        Err(e) => { *error=e.into(); Vec::new() }
+    }
+}
+
+#[cfg(windows)]
+fn read_windows_clipboard() -> Result<String, &'static str> {
+    // Called only for a click on Paste for the still-current, running terminal tab.
+    // The system clipboard is never persisted or logged here.
+    arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()).map_err(|e| {
+        match e {
+            arboard::Error::ContentNotAvailable => "The clipboard has no text to paste.",
+            _ => "Could not read clipboard text. Try again.",
+        }
+    })
+}
+
+#[cfg(all(windows, not(test)))]
+fn windows_menu_clipboard(_ctx: &egui::Context) -> Result<String, &'static str> {
+    read_windows_clipboard()
+}
+
+#[cfg(all(windows, test))]
+fn windows_menu_clipboard(ctx: &egui::Context) -> Result<String, &'static str> {
+    // Automated GUI tests never access the user's clipboard.
+    ctx.data_mut(|d| d.remove_temp::<String>(egui::Id::new("test-windows-paste")))
+        .ok_or("The clipboard has no text to paste.")
+}
+
+#[cfg(not(windows))]
+fn windows_menu_clipboard(_ctx: &egui::Context) -> Result<String, &'static str> {
+    Err("Clipboard access is unavailable.")
+}
+
 fn bracket_paste(bytes: &[u8]) -> Vec<u8> {
     let mut wrapped = b"\x1b[200~".to_vec();
     wrapped.extend_from_slice(bytes);
@@ -513,12 +627,11 @@ fn bracket_paste(bytes: &[u8]) -> Vec<u8> {
 }
 
 fn reviewed_paste_bytes(text: &str, bracketed: bool) -> Result<Vec<u8>, &'static str> {
-    let line = text.trim_end_matches(['\r', '\n']);
-    if !bracketed || !line.contains(['\r', '\n']) {
-        return paste_bytes(text).map(|bytes| if bracketed { bracket_paste(&bytes) } else { bytes });
+    if !bracketed || !text.contains(['\r', '\n']) {
+        return single_line_paste(text).map(|bytes| if bracketed { bracket_paste(&bytes) } else { bytes });
     }
-    if line.len() > PASTE_LIMIT { return Err("Paste is limited to 4 KiB."); }
-    let lines = line.replace("\r\n", "\n").replace('\r', "\n");
+    if text.len() > PASTE_LIMIT { return Err("Paste is limited to 4 KiB."); }
+    let lines = text.replace("\r\n", "\n").replace('\r', "\n");
     if lines.chars().any(|c| (c != '\n' && c.is_control()) || matches!(c, '\u{2028}' | '\u{2029}')) {
         return Err("Paste contains unsafe control characters. Nothing was sent.");
     }
@@ -532,7 +645,7 @@ struct TerminalInput {
     copy:bool,
 }
 
-fn input_batch(events:&mut Vec<egui::Event>,app_cursor:bool,mac:bool,linux_paste:bool)->TerminalInput{
+fn input_batch(events:&mut Vec<egui::Event>,app_cursor:bool,mac:bool,native_paste:bool)->TerminalInput{
     let mut result=TerminalInput::default();
     let mut ambiguous=false;
     let mut pending_alt: Option<Option<u8>>=None;
@@ -554,10 +667,9 @@ fn input_batch(events:&mut Vec<egui::Event>,app_cursor:bool,mac:bool,linux_paste
             if !mac && let Some(byte)=fallback {append(&mut result,&[27,byte]);}
         }
         match e {
-            // Linux egui translates both standard paste chords into a
-            // native Paste event. Accept it only after terminal focus
-            // is explicitly armed; leave other platform policies intact.
-            egui::Event::Paste(_) if !mac && !linux_paste=>{ambiguous=true;return false;}
+            // Egui translates explicit Windows/Linux paste chords into a native
+            // event. keyboard() calls this only for an armed terminal.
+            egui::Event::Paste(_) if !mac && !native_paste=>{ambiguous=true;return false;}
             egui::Event::Paste(s)=>{
                 if result.paste.is_none(){result.paste=Some(s.clone());}
                 return false;
@@ -603,26 +715,31 @@ impl PasteDraft {
 
     fn show(&mut self,ctx:&egui::Context,target:&str,bracketed:bool)->PasteDecision {
         let modal=egui::Modal::new(egui::Id::new("terminal-local-paste")).show(ctx,|ui|{
+            let colors=theme::roles(ctx);
+            ui.set_width((ctx.content_rect().width()-60.).min(510.));
+            ui.spacing_mut().item_spacing=egui::vec2(9.,9.);
             ui.heading("Paste into terminal");
-            ui.monospace(target);
-            ui.label("Review the text here, then choose Send to terminal. It won’t press Enter.");
+            ui.add(egui::Label::new(RichText::new(target).color(colors.accent).monospace()).wrap());
+            ui.label("Review locally. Send to terminal inserts the text without pressing Enter.");
             ui.weak("After sending, click the terminal to resume typing.");
-            let mut input=egui::TextEdit::multiline(&mut self.text)
-                .id(egui::Id::new("terminal-local-paste-private-input")).desired_rows(2).desired_width(410.)
+            let mut input=egui::ScrollArea::vertical().max_height((ctx.content_rect().height()*0.25).min(180.))
+                .show(ui,|ui|egui::TextEdit::multiline(&mut self.text)
+                .id(egui::Id::new("terminal-local-paste-private-input")).desired_rows(4).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace)
                 .hint_text(if cfg!(target_os="macos") {"Cmd+V to paste"} else {"Ctrl+V to paste"})
-                .show(ui);
+                .show(ui)).inner;
             // egui stores undo history behind a shared state handle. Clear it
             // every render so cancelled/sent drafts never survive in that state.
             input.state.clear_undoer();
             if self.first_frame {input.response.request_focus();self.first_frame=false;}
             let payload=reviewed_paste_bytes(&self.text, bracketed);
-            if self.text.trim_end_matches(['\r','\n']).contains(['\r','\n']) && !bracketed {
-                ui.weak("This terminal did not enable safe multiline paste. Edit this down to one line, or use an external terminal.");
-            }
-            if !self.text.is_empty() && let Err(e)=&payload{ui.weak(*e);}
+            let multiline=self.text.contains(['\r','\n']);
+            if multiline && !bracketed {
+                ui.colored_label(colors.error,"Nothing was sent. This session can’t safely accept multiple lines. Paste one line at a time.");
+            } else if !self.text.is_empty() && let Err(e)=&payload{ui.colored_label(colors.error,*e);}
             ui.horizontal(|ui|{
+                ui.spacing_mut().interact_size.y=32.;
                 if ui.button("Cancel").clicked(){return PasteDecision::Cancel;}
-                if ui.add_enabled(payload.is_ok(),egui::Button::new("Send to terminal")).clicked()
+                if theme::primary_button(ui,"Send to terminal",payload.is_ok(),egui::vec2(140.,32.)).clicked()
                     && let Ok(bytes)=payload {return PasteDecision::Send(bytes);}
                 PasteDecision::Keep
             }).inner
@@ -661,9 +778,16 @@ fn keyboard(ui: &mut egui::Ui, hit: &egui::Response, requested: bool, running: b
         *captured = false;
         return TerminalInput::default();
     }
-    if !*captured { return TerminalInput::default(); }
+    if !*captured {
+        // An explicit native Paste can arm this already-focused terminal;
+        // ordinary keys remain local until then.
+        if ui.input(|i|i.events.iter().any(|e|matches!(e,egui::Event::Paste(_)))) {
+            return ui.input_mut(|i|input_batch(&mut i.events,app_cursor,cfg!(target_os="macos"),true));
+        }
+        return TerminalInput::default();
+    }
     ui.memory_mut(|m|m.set_focus_lock_filter(hit.id, egui::EventFilter { tab:true, horizontal_arrows:true, vertical_arrows:true, escape:true }));
-    ui.input_mut(|i| input_batch(&mut i.events,app_cursor,cfg!(target_os="macos"),cfg!(target_os="linux")))
+    ui.input_mut(|i| input_batch(&mut i.events,app_cursor,cfg!(target_os="macos"),cfg!(any(target_os="linux",windows))))
 }
 
 impl App {
@@ -675,6 +799,7 @@ impl TerminalUi {
     fn panel(&mut self, ctx:&egui::Context, auto_copy:bool) {
         let deck=self;
         deck.poll();
+        let mut clipboard_reply=ctx.data_mut(|d|d.remove_temp::<(u64,Option<String>)>(egui::Id::new("drakops-clipboard-reply")));
         let selected_id=deck.tabs.get(deck.selected).map_or(0,|t|t.id);
         if let Some(until)=deck.deferred_copy.begin(ctx,selected_id)
             && let Some(tab)=deck.tabs.get_mut(deck.selected)
@@ -692,44 +817,98 @@ impl TerminalUi {
         }
         if deck.active(){ctx.request_repaint_after(Duration::from_millis(30));}
         if deck.tabs.is_empty(){return;}
-        if !deck.show {
-            deck.capture=false;
-            deck.paste_draft=None;
-            deck.drag_start=None;
-            egui::TopBottomPanel::bottom("ssh-collapsed").show(ctx,|ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong(format!("SSH terminal · {} tab(s)",deck.tabs.len()));
-                    if ui.button("Show terminal").clicked(){deck.show=true;}
-                });
-            });
-            return;
-        }
+        // The same tab strip remains available while the terminal is collapsed.
+        let colors=theme::roles(ctx);
         let mut close_requested=None;
-        let max_h=(ctx.content_rect().height()*0.53).max(125.);
-        egui::TopBottomPanel::bottom("homeops-terminal")
-            .resizable(true).min_height(125.).max_height(max_h).default_height(236.)
-            .show(ctx, |ui| {
-                let mut choose=None;
-                let mut background_close_pointer=false;
-                egui::ScrollArea::horizontal().id_salt("ssh-tabs").max_height(30.).show(ui,|ui|{
-                    ui.horizontal(|ui|for (i,tab) in deck.tabs.iter().enumerate(){
-                        let state=tab.session.as_ref().map(|s|s.state().label()).unwrap_or_else(||if tab.demo.is_some(){"Preview".into()}else{"Failed".into()});
-                        ui.push_id(tab.id,|ui|ui.horizontal(|ui|{
-                        ui.spacing_mut().item_spacing.x=3.;
-                        if ui.selectable_label(i==deck.selected,format!("{} · {}",tab.name,state)).on_hover_text(&tab.target).clicked(){choose=Some(i);}
-                        let label=format!("Close SSH tab: {}",tab.name);
-                        let response=ui.add_enabled(!tab.closing,egui::Button::new("×").small().min_size(egui::vec2(20.,20.)));
-                        response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,!tab.closing,&label));
-                        let response=response.on_hover_text(label);
-                        if i!=deck.selected && (response.is_pointer_button_down_on() || response.clicked()){
-                            background_close_pointer=true;
-                        }
-                        if response.clicked(){close_requested=Some(i);}
-                        }));
+        let mut background_close_pointer=false;
+        let mut choose=None;
+        egui::TopBottomPanel::top("session-strip")
+            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(12,4)).fill(colors.background))
+            .show(ctx,|ui|{
+                crate::cockpit::controls(ui);
+                ui.spacing_mut().interact_size.y=26.;
+                ui.horizontal(|ui|{
+                    let tabs=ui.menu_button(format!("Tabs  {}/{}     ",deck.tabs.len(),MAX_TABS),|ui|{
+                        ui.set_max_width(490.);
+                        ui.spacing_mut().button_padding=egui::vec2(8.,6.);
+                        egui::ScrollArea::vertical().max_height(ctx.content_rect().height()*0.65).show(ui,|ui|{
+                            for (i,tab) in deck.tabs.iter().enumerate() {
+                                ui.push_id(tab.id,|ui|{
+                                    let label=format!("{} · {}\n{}",tab.name,tab.status(),tab.target);
+                                    if ui.add(egui::Button::selectable(i==deck.selected,label).wrap()).clicked(){
+                                        choose=Some(i);
+                                        ui.close();
+                                    }
+                                });
+                            }
+                        });
+                    }).response.on_hover_text("Switch tabs by name or destination");
+                    let tip=tabs.rect.right_center()+egui::vec2(-13.,2.);
+                    let stroke=egui::Stroke::new(1.5_f32,colors.text);
+                    for dx in [-4.,4.] {
+                        ui.painter().line_segment([tip+egui::vec2(dx,-4.),tip],stroke);
+                    }
+                    let width=ui.available_width();
+                    let reveal=deck.strip_position.replace((selected_id,width))!=Some((selected_id,width));
+                    egui::ScrollArea::horizontal().id_salt("ssh-tabs").max_height(30.).show(ui,|ui|{
+                        ui.horizontal(|ui|{
+                            for (i,tab) in deck.tabs.iter().enumerate(){
+                                let item=ui.push_id(tab.id,|ui|ui.horizontal(|ui|{
+                                    ui.spacing_mut().item_spacing.x=3.;
+                                    let label=format!("{} · {}",tab.name,tab.status());
+                                    let response=ui.add(egui::Button::selectable(i==deck.selected,label)
+                                        .min_size(egui::vec2(0.,26.))).on_hover_text(&tab.target);
+                                    if response.clicked(){choose=Some(i);}
+                                    let label=format!("Close SSH tab: {}",tab.name);
+                                    let response=ui.add_enabled(!tab.closing,egui::Button::new("×").small().min_size(egui::vec2(20.,20.)));
+                                    response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,!tab.closing,&label));
+                                    let response=response.on_hover_text(label);
+                                    if i!=deck.selected && (response.is_pointer_button_down_on() || response.clicked()){
+                                        background_close_pointer=true;
+                                    }
+                                    if response.clicked(){close_requested=Some(i);}
+                                }));
+                                if i==deck.selected && reveal {
+                                    item.response.scroll_to_me_animation(None,egui::style::ScrollAnimation::none());
+                                }
+                            }
+                        });
                     });
                 });
-                let switched=choose.is_some_and(|i|i!=deck.selected);
-                if let Some(i)=choose{deck.select(i);ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().clear_selection();}
+            });
+        let switched=choose.is_some_and(|i|i!=deck.selected);
+        if let Some(i)=choose {
+            deck.show=true;
+            deck.select(i);
+            ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().clear_selection();
+        }
+
+        if !deck.show {
+            deck.reset_input();
+            if let Some(i)=close_requested {deck.close_tab(i);}
+            if let Some(tab)=deck.tabs.get(deck.selected) {
+                egui::TopBottomPanel::bottom("ssh-collapsed").show(ctx,|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Show terminal").clicked(){deck.show=true;}
+                        ui.monospace(&tab.target);
+                        ui.weak("Keyboard off");
+                    });
+                });
+            }
+            return;
+        }
+        // The header, session strip and status are already outside this rectangle.
+        // Keep room for route review and Return even at the minimum window size.
+        let available=ctx.available_rect();
+        let max_h=(ctx.content_rect().height()*0.85).min(available.height()-164.).max(135.);
+        let panel_id=egui::Id::new("homeops-terminal");
+        let previous=egui::panel::PanelState::load(ctx,panel_id);
+        let panel=egui::TopBottomPanel::bottom(panel_id)
+            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(9,5)).fill(colors.panel))
+            .resizable(true).default_height(266.).height_range(135.0..=max_h)
+            .show(ctx, |ui| {
+                crate::cockpit::controls(ui);
+                ui.spacing_mut().item_spacing=egui::vec2(if ui.available_width()<800.{6.}else{12.},5.);
                 if !deck.notice.is_empty(){ui.colored_label(theme::roles(ctx).error,&deck.notice);}
                 let t=&mut deck.tabs[deck.selected];
                 let tab_id=t.id;
@@ -746,6 +925,7 @@ impl TerminalUi {
                 }
                 let focus=ui.make_persistent_id(("terminal-input-focus",tab_id));
                 let mut paste_click=false;
+                let mut menu_paste_click=false;
                 let mut copy_click=false;
                 let mut jump_live=false;
                 let mut find_click=false;
@@ -756,9 +936,22 @@ impl TerminalUi {
                 let page_rows=t.session.as_ref().map_or(1,|s|s.screen().size().0.saturating_sub(1).max(1)) as isize;
                 let previous_font=deck.terminal_font;
                 ui.horizontal_wrapped(|ui| {
-                    ui.strong("SSH terminal");
-                    ui.label(RichText::new(&t.target).monospace());
-                    if let Some(s)=&t.session{ui.weak(s.state().label());}
+                    ui.label(RichText::new("SSH terminal").strong().color(colors.accent));
+                    ui.separator();
+                    let narrow=ctx.content_rect().width()<800.;
+                    let (status,ink)=if deck.capture && t.running() {
+                        (if narrow {"Keyboard active"} else {"Keyboard active · Ctrl+Esc"},colors.success)
+                    } else if t.running() && !narrow {
+                        ("Keyboard off · Click or F2",colors.muted)
+                    } else {("Keyboard off",colors.muted)};
+                    ui.label(RichText::new(status).color(ink).strong())
+                        .on_hover_text("Click the terminal or Tab to it and press F2. Ctrl+Esc releases typing. Drag to select.");
+                    ui.separator();
+                    ui.add(egui::Label::new(RichText::new(&t.target).monospace()).wrap());
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x=5.;
+                    ui.spacing_mut().button_padding=egui::vec2(6.,3.);
                     if t.session.is_some() {
                         find_click=ui.add_enabled(!alternate,egui::Button::new("Find").small())
                             .on_hover_text("Find text locally in this tab's terminal").clicked();
@@ -776,7 +969,7 @@ impl TerminalUi {
                     if t.session.as_ref().is_some_and(|s| matches!(s.state(),terminal::State::Running)) {
                         paste_click=ui.add_enabled(!t.find.open,egui::Button::new("Paste").small())
                             .on_hover_text("Review clipboard text locally before sending").clicked();
-                        ui.weak(if deck.capture {"Keyboard active | Ctrl+Esc to release"} else {"Click terminal to type | Drag to select | Tab then F2 for keyboard"});
+
                     }
                     if t.session.is_some() {
                         if ui.add_enabled(!t.find.open,egui::Button::new(if deck.copy_mode {"Back to terminal"}else{"Select text"}).small())
@@ -805,13 +998,18 @@ impl TerminalUi {
                     ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().clear_selection();
                 }
                 let close_tab=close_requested==Some(deck.selected);
-                if !t.error.is_empty(){ui.colored_label(theme::roles(ctx).error,&t.error);}
+                if !t.error.is_empty(){ui.colored_label(colors.error,&t.error);}
+                if let Some(terminal::State::Failed(reason))=t.session.as_ref().map(Session::state){
+                    ui.colored_label(colors.error,reason);
+                }
                 let failed=t.session.as_ref().is_some_and(|s|matches!(s.state(),terminal::State::Failed(_) | terminal::State::Exited(1..)))
                     || (t.session.is_none() && t.destination.is_some() && !t.error.is_empty());
                 if failed {
+                    ui.label("Check the account, address and port above against the terminal message. No other route was tried.");
                     ui.collapsing("Connection help",|ui| {
                         ui.label("New host? Verify its fingerprint independently before accepting it. For a changed key, stop and verify why it changed; do not accept it blindly.");
-                        ui.label("Permission denied or publickey? Check the saved username and your local SSH agent/key. Timed out or refused? Check the route, port, and whether SSH is running on the target.");
+                        ui.label("Permission denied? Confirm the account and key with the administrator. Timeout or refusal? Verify the chosen address, port and SSH service.");
+                        ui.label("To retry, select the device and review its route before choosing Connect.");
                     });
                     if let Some((device,route))=&t.destination {
                         ui.horizontal_wrapped(|ui|{
@@ -849,9 +1047,81 @@ impl TerminalUi {
                 let app_cursor=t.session.as_ref().is_some_and(|s| s.screen().application_cursor());
                 let focused=ctx.input(|i|i.focused && !i.events.iter().any(|e|matches!(e,egui::Event::WindowFocused(false))));
                 let paste_was_open=deck.paste_draft.is_some();
+                // The selectable row labels own drag gestures. Observe secondary
+                // clicks on the visible body without intercepting selection.
+                let menu_allowed=running && focused && !paste_was_open && !paste_click
+                    && !t.find.open && !find_click && !deck.copy_mode;
+                let mut menu_blocked=deck.paste_menu.is_some();
+                if !menu_allowed {
+                    deck.paste_menu=None;
+                } else {
+                    if let Some(pos)=ctx.pointer_interact_pos()
+                        && body.intersect(ui.clip_rect()).contains(pos)
+                        && ctx.layer_id_at(pos)==Some(ui.layer_id())
+                        && ctx.input(|i|i.pointer.secondary_pressed() || i.pointer.secondary_clicked())
+                    {
+                        menu_blocked=true;
+                        if ctx.input(|i|i.pointer.secondary_clicked()){deck.paste_menu=Some(pos);}
+                    }
+                    if let Some(pos)=deck.paste_menu {
+                        let mut open=true;
+                        egui::Popup::menu(&hit).id(focus.with("paste-menu")).at_position(pos)
+                            .open_bool(&mut open).show(|ui|{
+                                if ui.add(egui::Button::new("Paste").min_size(egui::vec2(134.,27.)))
+                                    .on_hover_text("Insert one clean line without pressing Enter. Multi-line text opens review.").clicked(){
+                                    paste_click=true;
+                                    menu_paste_click=true;
+                                    ui.close();
+                                }
+                            });
+                        if !open || paste_click {deck.paste_menu=None;}
+                    }
+                }
                 if paste_click {deck.copy_mode=false;}
-                if paste_click && running && focused {
-                    deck.paste_draft=Some(PasteDraft::new());
+                let mut menu_clipboard=None;
+                let reply=clipboard_reply.take();
+                let mut prefill=None;
+                if let Some(pending)=deck.clipboard_pending.take() {
+                    let moved=ctx.input(|i|i.events.iter().any(|e|matches!(e,egui::Event::PointerButton{pressed:true,..})));
+                    if pending.tab==tab_id && running && focused && !moved && !paste_click && !find_click
+                        && ctx.cumulative_frame_nr()<=pending.deadline
+                    {
+                        if let Some((ticket,text))=reply.filter(|(ticket,_)|*ticket==pending.ticket) {
+                            let _=ticket;
+                            prefill=Some((pending.direct,text.ok_or("The clipboard has no text to paste.")));
+                            paste_click=true;
+                        } else if ctx.cumulative_frame_nr()<pending.deadline {
+                            deck.clipboard_pending=Some(pending);
+                        }
+                    }
+                }
+                if paste_click && running && focused && prefill.is_none() {
+                    if cfg!(windows) {
+                        prefill=Some((menu_paste_click,windows_menu_clipboard(ctx)));
+                    } else {
+                        // The very next native frame reads the clipboard for this
+                        // ticket only, never into an unrelated terminal or editor.
+                        deck.clipboard_ticket=deck.clipboard_ticket.wrapping_add(1);
+                        let ticket=deck.clipboard_ticket;
+                        deck.clipboard_pending=Some(ClipboardPending{ticket,tab:tab_id,direct:menu_paste_click,deadline:ctx.cumulative_frame_nr()+2});
+                        ctx.data_mut(|d|d.insert_temp(egui::Id::new("drakops-clipboard-request"),ticket));
+                        ctx.request_repaint();
+                    }
+                }
+                if let Some((direct,data))=prefill {
+                    if direct {
+                        menu_clipboard=Some(data);
+                    } else {
+                        // The toolbar is the deliberate review path.
+                        match data {
+                            Ok(text) if text.len()<=PASTE_LIMIT => {
+                                t.error.clear();
+                                deck.paste_draft=Some(PasteDraft{text,first_frame:true});
+                            }
+                            Ok(_) => t.error="Paste is limited to 4 KiB.".into(),
+                            Err(e) => t.error=e.into(),
+                        }
+                    }
                 }
                 let mut submitted=None;
                 if let Some(draft)=&mut deck.paste_draft {
@@ -900,7 +1170,7 @@ impl TerminalUi {
                         found_offset=t.find.apply(s.find_text(&t.find.query),direction);
                     }
                 }
-                let blocked=paste_was_open || paste_click || find_was_open || find_click || t.find.open;
+                let blocked=menu_blocked || paste_was_open || paste_click || deck.clipboard_pending.is_some() || find_was_open || find_click || t.find.open;
                 let allow_history=deck.show && !switched && !close_tab && !deck.close_app && !blocked && focused;
                 let frame_bounds=ui.clip_rect().intersect(rect);
                 let hover=ui.input(|i| (!i.pointer.primary_down()).then(|| i.pointer.hover_pos()).flatten());
@@ -950,61 +1220,71 @@ impl TerminalUi {
                 // The background tab's close control is not an instruction to
                 // activate it or release the current session's keyboard capture.
                 let preserve_capture=background_close_pointer && deck.capture;
+                if deck.connect_focus==Some(tab_id) {
+                    let interrupted=ctx.input(|i|i.events.iter().any(|e|matches!(e,
+                        egui::Event::PointerButton{pressed:true,..}|egui::Event::Key{pressed:true,..}
+                        |egui::Event::Text(_)|egui::Event::Paste(_))));
+                    if interrupted || !focused || blocked || close_tab || deck.close_app || !t.active() {
+                        deck.connect_focus=None;
+                    } else if running {
+                        hit.request_focus();
+                        deck.connect_focus=None;
+                    }
+                }
+                if deck.paste_enter_guard==Some(tab_id) && running && focused && !blocked {
+                    ui.input_mut(|i|i.events.retain(|e|{
+                        if let egui::Event::Key{key:Key::Enter,pressed,repeat,..}=e {
+                            if *pressed && *repeat && deck.paste_enter_guard.is_some(){ return false; }
+                            deck.paste_enter_guard=None;
+                        }
+                        true
+                    }));
+                }
                 let routed=keyboard(ui,&hit,preserve_capture,running && !deck.copy_mode && !blocked,&mut deck.capture,app_cursor);
                 if routed.copy && !navigating {deck.copy_mode=true;deck.capture=false;}
+                let direct_terminal_paste=menu_clipboard.is_some() || routed.paste.is_some();
                 let bytes=if let Some(bytes)=submitted {
                     // Leave terminal capture released. Even a held Enter or
                     // queued key from the editor cannot reach SSH after closing.
                     deck.capture=false;t.error.clear();bytes
-                } else if running && deck.capture && !deck.copy_mode && !blocked && !navigating {
+                } else if let Some(data)=menu_clipboard {
+                    direct_paste(data,alternate,bracketed,&mut t.error,&mut deck.paste_draft,&mut deck.capture)
+                } else if running && (deck.capture || routed.paste.is_some())
+                    && !deck.copy_mode && !blocked && !navigating {
                     match routed.paste {
-                        Some(text)=> {
-                            let multiline=text.trim_end_matches(['\r','\n']).contains(['\r','\n']);
-                            if cfg!(target_os="linux") && text.trim_end_matches(['\r','\n']).len()>PASTE_LIMIT {
-                                t.error="Paste is limited to 4 KiB.".into();
-                                Vec::new()
-                            } else if cfg!(target_os="linux") && multiline {
-                                // Never send real line breaks from the shortcut itself.
-                                deck.paste_draft=Some(PasteDraft{text,first_frame:true});
-                                deck.capture=false;
-                                Vec::new()
-                            } else {
-                                match paste_bytes(&text) {
-                                    Ok(_) if cfg!(target_os="linux") && alternate && !bracketed => {
-                                        t.error="Direct paste is unavailable in this full-screen program. Use Paste to review the text.".into();
-                                        Vec::new()
-                                    }
-                                    Ok(bytes)=>{
-                                        t.error.clear();
-                                        if bracketed {bracket_paste(&bytes)} else {bytes}
-                                    }
-                                    Err(e)=>{t.error=e.into();Vec::new()}
-                                }
-                            }
-                        }
+                        Some(text) => direct_paste(Ok(text),alternate,bracketed,&mut t.error,&mut deck.paste_draft,&mut deck.capture),
                         None=>routed.bytes,
                     }
                 }else{Vec::new()};
-                let has_focus=deck.capture;
                 if let Some(s)=t.session.as_mut(){
                     if s.state().is_active() && s.screen().size()!=(dims,cols) {
                         let _=s.resize(dims,cols);
                     }
                     if !bytes.is_empty() {
                         match s.send(&bytes) {
-                            Ok(()) if offset>0=>{
-                                s.set_scrollback(0);
-                                offset=0;
-                                t.scroll.wheel_remainder=0.;
-                                deck.drag_start=None;
-                                deck.label_origin=false;
-                                ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().clear_selection();
+                            Ok(())=>{
+                                if direct_terminal_paste {
+                                    // The successfully pasted text belongs to this tab.
+                                    // Restore focus for the next deliberate key, not
+                                    // the event batch that triggered Paste.
+                                    hit.request_focus();
+                                    deck.capture=true;
+                                    deck.paste_enter_guard=Some(tab_id);
+                                }
+                                if offset>0 {
+                                    s.set_scrollback(0);
+                                    offset=0;
+                                    t.scroll.wheel_remainder=0.;
+                                    deck.drag_start=None;
+                                    deck.label_origin=false;
+                                    ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().clear_selection();
+                                }
                             }
-                            Ok(())=>(),
                             Err(e)=>t.error=e,
                         }
                     }
                 }
+                let has_focus=deck.capture;
                 let colors=theme::roles(ctx);
                 ui.scope_builder(egui::UiBuilder::new().max_rect(body),|ui|{
                 egui::Frame::new().fill(colors.background).stroke(egui::Stroke::new(1.0_f32,if has_focus || focus_outline{colors.accent}else{colors.border})).inner_margin(5).show(ui,|ui| {
@@ -1062,6 +1342,14 @@ impl TerminalUi {
                 });
                 });
             });
+        // egui remembers the clamped size. Keep the user's taller split across a
+        // temporary window shrink, unless they dragged the divider down again.
+        if let Some(saved)=previous
+            && saved.rect.height()>max_h
+            && panel.response.rect.top()<=available.bottom()-max_h+0.5
+        {
+            ctx.data_mut(|data|data.insert_persisted(panel_id,saved));
+        }
         if let Some(i)=close_requested {deck.close_tab(i);}
     }
 }
@@ -1446,6 +1734,142 @@ mod tests {
     }
 
     #[test]
+    fn context_paste_reviews_locally_and_switching_never_forwards_input() {
+        use egui::{
+            Event,
+            PointerButton::{Primary, Secondary},
+            Pos2,
+        };
+        let ctx = egui::Context::default();
+        let mut deck = TerminalUi::default();
+        let (a, first) = crate::terminal::tests::synthetic_io();
+        let (b, second) = crate::terminal::tests::synthetic_io();
+        let book = crate::demo_book();
+        deck.start_with(&book.devices[0], Route::Lan, false, false, |_| Ok(a));
+        deck.start_with(&book.devices[1], Route::Saved, false, false, |_| Ok(b));
+
+        let frame = |deck: &mut TerminalUi, events| {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        egui::vec2(1100., 720.),
+                    )),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| deck.panel(ctx, false),
+            );
+            assert!(output.platform_output.commands.is_empty());
+            output
+                .shapes
+                .into_iter()
+                .filter_map(|s| {
+                    if let egui::Shape::Text(t) = s.shape {
+                        Some((
+                            t.galley.text().to_owned(),
+                            t.visual_bounding_rect().center(),
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let click = |deck: &mut TerminalUi, pos, button| {
+            let event = |pressed| Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame(deck, vec![Event::PointerMoved(pos), event(true)]);
+            frame(deck, vec![event(false)]);
+            frame(deck, vec![])
+        };
+        let point = |view: &[(String, Pos2)], label: &str| {
+            view.iter()
+                .rev()
+                .find(|(s, _)| s == label)
+                .unwrap_or_else(|| panic!("Missing {label}"))
+                .1
+        };
+        let idle = || {
+            assert!(first.input.try_recv().is_err());
+            assert!(second.input.try_recv().is_err());
+        };
+        let enter = || Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let body = egui::pos2(410., 590.);
+        frame(&mut deck, vec![]);
+        click(&mut deck, body, Primary);
+        assert!(deck.capture);
+        let menu = click(&mut deck, body, Secondary);
+        assert!(deck.paste_menu.is_some() && !deck.capture);
+        assert_eq!(menu.iter().filter(|(s, _)| s == "Paste").count(), 2);
+        frame(&mut deck, vec![Event::Paste("unrequested".into())]);
+        #[cfg(windows)]
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("test-windows-paste"), "first\r\nsecond".to_owned()));
+        click(&mut deck, point(&menu, "Paste"), Primary);
+        assert!(deck.paste_menu.is_none());
+        if !cfg!(windows) {
+            let ticket=deck.clipboard_pending.as_ref().unwrap().ticket;
+            ctx.data_mut(|d|d.insert_temp(egui::Id::new("drakops-clipboard-reply"),(ticket,Some("first\r\nsecond".to_owned()))));
+            frame(&mut deck,vec![]);
+        }
+        assert_eq!(deck.paste_draft.as_ref().unwrap().text,"first\r\nsecond");
+        let target = "alex@proxmox-mini.example:22  |  Tailscale (default)";
+        for _ in 0..3 { frame(&mut deck,vec![]); }
+        let review=frame(&mut deck,vec![]);
+        assert_eq!(review.iter().filter(|(s, _)| s == target).count(), 2);
+        let blocked = frame(&mut deck, vec![]);
+        assert!(
+            blocked
+                .iter()
+                .any(|(s, _)| s.starts_with("Nothing was sent."))
+        );
+        click(&mut deck, point(&blocked, "Send to terminal"), Primary);
+        assert!(deck.paste_draft.is_some());
+        idle();
+
+        // A tab change during review must drop the draft, even without Cancel.
+        deck.select(0);
+        frame(&mut deck, vec![Event::Text("ignored".into()), enter()]);
+        assert!(deck.paste_draft.is_none() && !deck.capture);
+        idle();
+        let menu = click(&mut deck, body, Secondary);
+        #[cfg(windows)]
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("test-windows-paste"), "marker".to_owned()));
+        click(&mut deck, point(&menu, "Paste"), Primary);
+        if !cfg!(windows) {
+            let ticket=deck.clipboard_pending.as_ref().unwrap().ticket;
+            ctx.data_mut(|d|d.insert_temp(egui::Id::new("drakops-clipboard-reply"),(ticket,Some("marker".to_owned()))));
+            frame(&mut deck,vec![]);
+        }
+        assert!(deck.paste_draft.is_none());
+        assert_eq!(first.input.try_recv().unwrap(), b"marker");
+        frame(&mut deck, vec![Event::Key{key:Key::Enter,physical_key:None,pressed:false,repeat:false,modifiers:Modifiers::NONE}]);
+        frame(&mut deck, vec![enter()]);
+        assert!(deck.capture);
+        assert_eq!(first.input.try_recv().unwrap(),b"\r");
+        idle();
+
+        let menu = click(&mut deck, body, Secondary);
+        assert!(deck.paste_menu.is_some());
+        click(&mut deck, point(&menu, "Proxmox Mini · Running"), Primary);
+        assert_eq!(deck.selected, 1);
+        assert!(deck.paste_menu.is_none() && !deck.capture);
+        frame(&mut deck, vec![Event::Paste("late".into()), enter()]);
+        idle();
+    }
+
+    #[test]
     fn staged_paste_uses_local_editor_and_enter_never_submits(){
         let ctx=egui::Context::default();
         let mut draft=PasteDraft::new();
@@ -1520,14 +1944,190 @@ mod tests {
     fn reviewed_multiline_requires_bracketed_mode_and_rejects_embedded_control_sequences() {
         let text="hostname\r\nuptime\n";
         assert!(reviewed_paste_bytes(text,false).is_err());
-        assert_eq!(reviewed_paste_bytes(text,true).unwrap(),b"\x1b[200~hostname\nuptime\x1b[201~");
-        assert_eq!(reviewed_paste_bytes("host\n",true).unwrap(),b"\x1b[200~host\x1b[201~");
+        assert_eq!(reviewed_paste_bytes(text,true).unwrap(),b"\x1b[200~hostname\nuptime\n\x1b[201~");
+        assert_eq!(reviewed_paste_bytes("host\n",true).unwrap(),b"\x1b[200~host\n\x1b[201~");
         for text in ["a\nb\x1b[201~", "a\nb\x00", "a\nb\u{2028}", "a\nb\t"] {
             assert!(reviewed_paste_bytes(text,true).is_err());
         }
         assert!(reviewed_paste_bytes(&format!("a\n{}", "x".repeat(PASTE_LIMIT)),true).is_err());
     }
 
+
+    #[cfg(windows)]
+    #[test]
+    fn focused_windows_paste_paths_send_one_clean_line_and_review_all_line_breaks() {
+        let ctx=egui::Context::default();
+        let (session,io)=crate::terminal::tests::synthetic_io();
+        let mut deck=TerminalUi {
+            show:true,
+            tabs:vec![TerminalTab {id:129,session:Some(session),target:"fixture".into(),..Default::default()}],
+            ..Default::default()
+        };
+        let frame=|deck:&mut TerminalUi,events| {
+            let bounds=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(800.,600.));
+            ctx.run(egui::RawInput{screen_rect:Some(bounds),focused:true,events,..Default::default()},|ctx|deck.panel(ctx,false))
+        };
+        let paste=|text:&str|egui::Event::Paste(text.into());
+        let enter=||egui::Event::Key{key:Key::Enter,physical_key:None,pressed:true,repeat:false,modifiers:Modifiers::NONE};
+        let body=egui::pos2(350.,540.);
+        let click=|pressed|egui::Event::PointerButton{pos:body,button:egui::PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
+        let _=frame(&mut deck,vec![paste("not focused")]);
+        assert!(io.input.try_recv().is_err());
+        let _=frame(&mut deck,vec![egui::Event::PointerMoved(body),click(true)]);
+        let _=frame(&mut deck,vec![click(false)]);
+        assert!(deck.capture);
+        let _=frame(&mut deck,vec![paste("  fixture safety  "),paste("duplicate"),enter()]);
+        assert_eq!(io.input.try_recv().unwrap(),b"  fixture safety  ");
+        assert!(io.input.try_recv().is_err());
+        let _=frame(&mut deck,vec![paste("refuse\x1b[0m"),enter()]);
+        assert!(io.input.try_recv().is_err() && deck.paste_draft.is_none());
+        let _=frame(&mut deck,vec![paste("tail\r\n"),enter()]);
+        assert!(io.input.try_recv().is_err() && !deck.capture);
+        assert_eq!(deck.paste_draft.as_ref().unwrap().text,"tail\r\n");
+        assert!(single_line_paste("tail\r\n").is_err());
+        assert!(single_line_paste("a\t").is_err());
+        assert!(single_line_paste(&"x".repeat(PASTE_LIMIT+1)).is_err());
+    }
+
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_reconnect_and_repeated_pastes_accept_only_the_next_distinct_enter() {
+        use egui::{Event,PointerButton::{Primary,Secondary},Pos2};
+        let ctx=egui::Context::default();
+        let d=crate::demo_book().devices.remove(0);
+        let mut deck=TerminalUi::default();
+        let frame=|deck:&mut TerminalUi,events| {
+            ctx.run(egui::RawInput{
+                screen_rect:Some(egui::Rect::from_min_size(Pos2::ZERO,egui::vec2(1100.,720.))),
+                focused:true,events,..Default::default()
+            },|ctx|deck.panel(ctx,false)).shapes.into_iter().filter_map(|shape|
+                if let egui::Shape::Text(t)=shape.shape {Some((t.galley.text().to_owned(),t.visual_bounding_rect().center()))} else {None}
+            ).collect::<Vec<_>>()
+        };
+        let point=|view:&[(String,Pos2)],label:&str|view.iter().rev().find(|(s,_)|s==label).unwrap().1;
+        let click=|deck:&mut TerminalUi,pos,button,extra:Vec<Event>| {
+            let e=|pressed| Event::PointerButton{pos,button,pressed,modifiers:Modifiers::NONE};
+            frame(deck,vec![Event::PointerMoved(pos),e(true)]);
+            let mut release=vec![e(false)];
+            release.extend(extra);
+            frame(deck,release);
+            frame(deck,vec![])
+        };
+        let enter=|pressed,repeat|Event::Key{key:Key::Enter,physical_key:None,pressed,repeat,modifiers:Modifiers::NONE};
+        let paste=||Event::Paste("same benign text".into());
+        let body=egui::pos2(410.,590.);
+        let (a,first)=crate::terminal::tests::synthetic_io();
+        deck.start_with(&d,Route::Saved,false,false,|_|Ok(a));
+        let old_id=deck.tabs[deck.selected].id;
+        frame(&mut deck,vec![]);
+        assert!(!deck.capture,"Connect must not arm ordinary typing");
+        frame(&mut deck,vec![Event::Text("local typing".into())]);
+        assert!(first.input.try_recv().is_err());
+        frame(&mut deck,vec![paste(),paste(),enter(true,false)]);
+        assert_eq!(first.input.try_recv().unwrap(),b"same benign text");
+        assert!(deck.capture && first.input.try_recv().is_err());
+        frame(&mut deck,vec![enter(true,true)]);
+        assert!(first.input.try_recv().is_err(),"held Enter after Paste must not submit");
+        frame(&mut deck,vec![enter(false,false)]);
+        frame(&mut deck,vec![enter(true,false)]);
+        assert_eq!(first.input.try_recv().unwrap(),b"\r");
+        frame(&mut deck,vec![enter(false,false),paste()]);
+        assert_eq!(first.input.try_recv().unwrap(),b"same benign text");
+
+        let view=frame(&mut deck,vec![]);
+        click(&mut deck,point(&view,"Disconnect"),Primary,vec![]);
+        first.finish();
+        frame(&mut deck,vec![]);
+        assert!(!deck.capture && !deck.tabs[deck.selected].running());
+        frame(&mut deck,vec![paste()]);
+        assert!(first.input.try_recv().is_err());
+
+        // Reconnection creates a new tab identity even if it reuses the slot.
+        let (b,second)=crate::terminal::tests::synthetic_io();
+        deck.start_with(&d,Route::Saved,false,false,|_|Ok(b));
+        assert_ne!(old_id,deck.tabs[deck.selected].id);
+        frame(&mut deck,vec![]);
+        assert!(!deck.capture);
+        frame(&mut deck,vec![paste(),enter(true,false)]);
+        assert_eq!(second.input.try_recv().unwrap(),b"same benign text");
+        assert!(second.input.try_recv().is_err());
+        frame(&mut deck,vec![enter(false,false)]);
+        frame(&mut deck,vec![enter(true,false)]);
+        assert_eq!(second.input.try_recv().unwrap(),b"\r");
+        frame(&mut deck,vec![enter(false,false)]);
+
+        for _ in 0..2 {
+            let view=click(&mut deck,body,Secondary,vec![]);
+            assert!(deck.paste_menu.is_some());
+            ctx.data_mut(|data|data.insert_temp(egui::Id::new("test-windows-paste"),"same benign text".to_owned()));
+            click(&mut deck,point(&view,"Paste"),Primary,vec![enter(true,false)]);
+            assert_eq!(second.input.try_recv().unwrap(),b"same benign text");
+            assert!(deck.capture && second.input.try_recv().is_err());
+            frame(&mut deck,vec![enter(true,true)]);
+            assert!(second.input.try_recv().is_err());
+            frame(&mut deck,vec![enter(false,false)]);
+            frame(&mut deck,vec![enter(true,false)]);
+            assert_eq!(second.input.try_recv().unwrap(),b"\r");
+            frame(&mut deck,vec![enter(false,false)]);
+        }
+        assert!(first.input.try_recv().is_err() && second.input.try_recv().is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "native synthetic local ConPTY and GUI input fixture, never SSH"]
+    fn windows_local_conpty_paste_takes_one_deliberate_enter() {
+        use egui::{Event,Pos2};
+        let mut session=crate::terminal::tests::windows_local_echo_fixture();
+        crate::terminal::tests::until(&mut session,|s|s.state()==&terminal::State::Running && s.screen().contents().contains("[drakops-qa-ready]"));
+        let ctx=egui::Context::default();
+        let d=crate::demo_book().devices.remove(0);
+        let mut deck=TerminalUi::default();
+        deck.start_with(&d,Route::Saved,false,false,|_|Ok(session));
+        let frame=|deck:&mut TerminalUi,events| {
+            let _=ctx.run(egui::RawInput{
+                screen_rect:Some(egui::Rect::from_min_size(Pos2::ZERO,egui::vec2(1100.,720.))),
+                focused:true,events,..Default::default()
+            },|ctx|deck.panel(ctx,false));
+        };
+        let enter=|pressed|Event::Key{key:Key::Enter,physical_key:None,pressed,repeat:false,modifiers:Modifiers::NONE};
+        frame(&mut deck,vec![]);
+        frame(&mut deck,vec![Event::Paste("echo [fixture-%DRAKOPS_LOCAL_PASTE_FIXTURE%]".into()),enter(true)]);
+        let s=&mut deck.tabs[deck.selected].session.as_mut().unwrap();
+        crate::terminal::tests::until(s,|s|s.screen().contents().contains("echo [fixture-%DRAKOPS_LOCAL_PASTE_FIXTURE%]"));
+        assert!(!s.screen().contents().contains("[fixture-only_local]"),"paste must not execute");
+        frame(&mut deck,vec![enter(false)]);
+        frame(&mut deck,vec![enter(true)]);
+        let s=&mut deck.tabs[deck.selected].session.as_mut().unwrap();
+        crate::terminal::tests::until(s,|s|s.screen().contents().contains("[fixture-only_local]"));
+        s.disconnect();
+        crate::terminal::tests::until(s,|s|s.state()==&terminal::State::Disconnected);
+    }
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an explicitly private, noninteractive Windows clipboard station"]
+    fn private_windows_clipboard_preserves_input_for_policy() {
+        #[link(name="user32")]
+        unsafe extern "system" {
+            fn GetProcessWindowStation() -> *mut std::ffi::c_void;
+            fn GetUserObjectInformationW(handle:*mut std::ffi::c_void,index:i32,buf:*mut std::ffi::c_void,len:u32,needed:*mut u32)->i32;
+        }
+        let mut name=[0u16;128];
+        let got=unsafe{GetUserObjectInformationW(GetProcessWindowStation(),2,name.as_mut_ptr().cast(),256,std::ptr::null_mut())};
+        assert_ne!(got,0);
+        let name=String::from_utf16_lossy(&name[..name.iter().position(|&ch|ch==0).unwrap()]);
+        assert!(name.starts_with("DrakPasteQA_"),"private window station required; did not touch clipboard");
+        let expected=std::env::var("DRAKOPS_CLIPBOARD_TEST_STATION").unwrap();
+        assert_eq!(name,expected,"private fixture window station mismatch");
+        let mut native=arboard::Clipboard::new().expect("open isolated test clipboard");
+        native.set_text("  synthetic local  ").unwrap();
+        assert_eq!(read_windows_clipboard().unwrap(),"  synthetic local  ");
+        native.set_text("line\r\n").unwrap();
+        assert_eq!(read_windows_clipboard().unwrap(),"line\r\n");
+        native.set_text("control\x1b").unwrap();
+        assert_eq!(read_windows_clipboard().unwrap(),"control\x1b");
+    }
     #[cfg(target_os="linux")]
     #[test]
     fn focused_linux_terminal_pastes_one_line_and_reviews_multiple_lines_locally() {
@@ -1553,9 +2153,10 @@ mod tests {
         let _=frame(&mut deck,vec![pointer(false)]);
         assert!(deck.capture);
 
-        let _=frame(&mut deck,vec![paste("hostname\r\n"),enter()]);
+        let _=frame(&mut deck,vec![paste("hostname"),enter()]);
         assert_eq!(io.input.try_recv().unwrap(),b"hostname");
         assert!(io.input.try_recv().is_err());
+        let _=frame(&mut deck,vec![egui::Event::Key {key:Key::Enter,physical_key:None,pressed:false,repeat:false,modifiers:Modifiers::NONE}]);
         let _=frame(&mut deck,vec![enter()]);
         assert_eq!(io.input.try_recv().unwrap(),b"\r");
         let _=frame(&mut deck,vec![paste("reject \x1b[1~")]);
@@ -1646,18 +2247,59 @@ mod tests {
     }
 
     #[test]
+    fn show_session_only_reveals_a_matching_open_endpoint_without_capturing_input() {
+        let device = Device {
+            alias: "lab".into(), user: "alex".into(), port: 2222,
+            host: "lab.example".into(), lan: "192.0.2.2".into(), ..Default::default()
+        };
+        let (session, io) = crate::terminal::tests::synthetic_io();
+        let mut deck = TerminalUi::default();
+        deck.tabs.push(TerminalTab::default());
+        deck.tabs.push(TerminalTab {
+            id: 9, destination: Some((device.clone(), Route::Saved)),
+            session: Some(session), ..Default::default()
+        });
+        assert!(deck.matching_tab_info(&device, Route::Saved, false).is_some());
+        assert!(deck.matching_tab_info(&device, Route::Lan, false).is_none());
+        for other in [
+            Device { user: "other".into(), ..device.clone() },
+            Device { port: 22, ..device.clone() },
+            Device { host: "other.example".into(), ..device.clone() },
+        ] {
+            assert!(deck.matching_tab_info(&other, Route::Saved, false).is_none());
+        }
+        deck.tabs[1].closing = true;
+        assert!(deck.matching_tab_info(&device, Route::Saved, false).is_none());
+        deck.tabs[1].closing = false;
+        deck.capture = true;
+        deck.return_to_tab(&device, Route::Saved, false, 9);
+        assert!(deck.show && !deck.capture);
+        assert_eq!(deck.selected, 1);
+        assert_eq!(deck.tabs.len(), 2);
+        assert!(io.input.try_recv().is_err());
+
+        io.finish();
+        deck.poll();
+        assert!(deck.matching_tab_info(&device, Route::Saved, false).is_none());
+        deck.return_to_tab(&device, Route::Saved, false, 9);
+        assert_eq!(deck.tabs.len(), 2);
+        assert!(deck.notice.contains("ended"));
+        assert!(!deck.active());
+    }
+
+    #[test]
     fn explicit_same_endpoint_tab_is_independent_and_default_connect_reuses_it(){
         use crate::terminal::tests::{fixture,until};
         let d=Device{alias:"dev".into(),name:"DLMS DEV".into(),host:"192.0.2.13".into(),user:"tester".into(),..Default::default()};
         let mut deck=TerminalUi::default();
-        assert!(!deck.can_offer_new_tab(&d,Route::Saved));
+        assert!(deck.matching_tab_info(&d,Route::Saved,false).is_none());
         let fake=|args:&[String]|{
             assert_eq!(args,d.ssh_args(Route::Saved).unwrap());
             Ok(fixture())
         };
         deck.start_with(&d,Route::Saved,false,false,fake);
         let original=deck.tabs[0].id;
-        assert!(deck.can_offer_new_tab(&d,Route::Saved));
+        assert!(deck.matching_tab_info(&d,Route::Saved,false).is_some());
         deck.start_with(&d,Route::Saved,false,false,|_|panic!("default Connect must not spawn"));
         assert_eq!(deck.tabs.len(),1);
         deck.capture=true;
@@ -1672,7 +2314,7 @@ mod tests {
         deck.start_with(&d,Route::Saved,false,false,|_|panic!("already-selected healthy tab must be reused"));
         assert_eq!(deck.selected,1);
         for t in &mut deck.tabs {
-            until(t.session.as_mut().unwrap(),|s|s.screen().contents().contains("[fixture-ready]"));
+            until(t.session.as_mut().unwrap(),|s|matches!(s.state(),terminal::State::Running) && s.screen().contents().contains("[fixture-ready]"));
         }
         let additional=deck.tabs[1].session.as_mut().unwrap();
         additional.send(b"second-only\r").unwrap();
@@ -1717,4 +2359,153 @@ mod tests {
         assert!(t.tabs[0].demo.as_ref().unwrap().screen().contents().contains("no SSH connection"));
         assert!(t.tabs[0].session.is_none());
     }
+
+    #[test]
+    fn production_actions_follow_the_reviewed_endpoint_without_network_io() {
+        use eframe::App as _;
+        let ctx = egui::Context::default();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), true);
+        // Render production labels with a disposable path. Never click Connect.
+        let tmp = tempfile::tempdir().unwrap();
+        app.path = Some(tmp.path().join("synthetic.json"));
+        let d = app.book.devices[0].clone();
+        let view = |app: &mut App, size| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |ctx| app.update(ctx, &mut eframe::Frame::_new_kittest()),
+            )
+            .shapes
+            .into_iter()
+            .filter_map(|s| {
+                let egui::Shape::Text(t) = s.shape else {
+                    return None;
+                };
+                s.clip_rect
+                    .contains_rect(t.visual_bounding_rect())
+                    .then(|| t.galley.text().to_owned())
+            })
+            .collect::<Vec<_>>()
+        };
+        let normal = egui::vec2(1100., 720.);
+        let short = egui::vec2(675., 460.);
+        let initial = view(&mut app, normal);
+        assert!(initial.iter().any(|s| s == "Connect"));
+        assert!(!initial.iter().any(|s| s == "Return to tab"));
+        let (session, io) = crate::terminal::tests::synthetic_io();
+        app.terminal
+            .start_with(&d, Route::Saved, false, false, |_| Ok(session));
+        for size in [normal, short] {
+            view(&mut app, size);
+            let labels = view(&mut app, size);
+            assert!(labels.iter().any(|s| s == "Return to tab"));
+            assert!(!labels.iter().any(|s| s == "Connect"));
+            assert!(
+                labels
+                    .iter()
+                    .any(|s| s.contains("alex@framework-desktop.example:22"))
+            );
+            assert!(labels.iter().any(|s| s.contains("Keyboard off")));
+        }
+        app.routes
+            .insert(d.alias.clone(), (Route::Lan, d.lan.clone()));
+        let labels = view(&mut app, normal);
+        assert!(labels.iter().any(|s| s == "Connect"));
+        assert!(labels.iter().any(|s| s == "alex@192.0.2.16:22 · LAN"));
+        assert!(
+            labels
+                .iter()
+                .any(|s| s == "alex@framework-desktop.example:22  |  Tailscale (default)")
+        );
+        assert!(io.input.try_recv().is_err());
+    }
+
+    #[test]
+    fn unavailable_saved_host_never_tries_an_alternate_or_reuses_it() {
+        let d = crate::demo_book().devices.remove(0);
+        let mut deck = TerminalUi::default();
+        let (lan, io) = crate::terminal::tests::synthetic_io();
+        deck.start_with(&d, Route::Lan, false, false, |_| Ok(lan));
+        deck.start_with(&d, Route::Saved, false, false, |args| {
+            assert_eq!(args, ["-l", "alex", "--", "framework-desktop.example"]);
+            Err("Synthetic host unavailable".into())
+        });
+        let ctx = egui::Context::default();
+        let frame = ctx.run(Default::default(), |ctx| deck.panel(ctx, false));
+        let labels: Vec<_> = frame.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        }).collect();
+        assert!(labels.contains(&"Synthetic host unavailable"));
+        assert!(labels.contains(&"Connection help"));
+        assert!(labels.iter().any(|s| s.contains("No other route was tried.")));
+        assert!(labels.iter().any(|s| s.contains("alex@framework-desktop.example:22")));
+        assert_eq!(deck.tabs.len(), 2);
+        assert_eq!(deck.selected, 1);
+        assert_eq!(deck.matching_tab(&d, Route::Saved, false), None);
+        assert_eq!(deck.matching_tab(&d, Route::Lan, false), Some(0));
+        assert!(io.input.try_recv().is_err());
+    }
+
+    #[test]
+    fn return_requires_the_displayed_live_tab_and_exact_endpoint() {
+        let d = crate::demo_book().devices.remove(0);
+        let mut deck = TerminalUi::default();
+        let (first, io) = crate::terminal::tests::synthetic_io();
+        let (second, other) = crate::terminal::tests::synthetic_io();
+        deck.start_with(&d, Route::Saved, false, false, |_| Ok(first));
+        let id = deck.tabs[0].id;
+        deck.start_with(&d, Route::Saved, false, true, |_| Ok(second));
+        let second_id = deck.tabs[1].id;
+        assert_eq!(deck.matching_tab_info(&d, Route::Saved, false), Some((second_id, "Framework Desktop (2)")));
+        for changed in [
+            Device { user: "Alex".into(), ..d.clone() },
+            Device { port: 2202, ..d.clone() },
+            Device { host: "other.example".into(), ..d.clone() },
+        ] {
+            assert!(deck.matching_tab_info(&changed, Route::Saved, false).is_none());
+        }
+        assert!(deck.matching_tab_info(&d, Route::Lan, false).is_none());
+        assert!(deck.matching_tab_info(&d, Route::Saved, true).is_none());
+        deck.show = false;
+        other.finish();
+        deck.poll();
+        deck.return_to_tab(&d, Route::Saved, false, second_id);
+        assert!(!deck.show && deck.selected == 1); // don't substitute the still-running first tab
+        deck.capture = true;
+        deck.paste_draft = Some(PasteDraft::new());
+        deck.return_to_tab(&d, Route::Saved, false, id);
+        assert!(deck.show && deck.selected == 0 && deck.tabs.len() == 2);
+        assert!(!deck.capture && deck.paste_draft.is_none() && io.input.try_recv().is_err());
+    }
+}
+
+// Native smoke harness. Only the test binary can open these local PTYs.
+// Both children run the fixed, single-line Rust fixture, never a shell.
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "interactive X11 test, requires a private display"]
+fn native_demo_ptys() {
+    use egui_winit::winit::platform::x11::EventLoopBuilderExtX11;
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1100., 720.])
+            .with_min_inner_size([675., 460.]),
+        event_loop_builder: Some(Box::new(|builder| {
+            builder.with_x11().with_any_thread(true);
+        })),
+        ..Default::default()
+    };
+    eframe::run_native("DrakOps · Local PTY test", options, Box::new(|cc| {
+        let mut app = App::new(cc, true);
+        for device in app.book.devices.iter().take(2).rev() {
+            app.terminal.start_with(device, Route::Saved, false, false, |_| {
+                Ok(terminal::tests::fixture())
+            });
+        }
+        app.status = "Synthetic PTYs only · no SSH · one line per fixture".into();
+        Ok(Box::new(app))
+    })).unwrap();
 }
