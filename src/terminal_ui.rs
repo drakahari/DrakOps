@@ -557,7 +557,7 @@ fn paste_bytes(text:&str)->Result<Vec<u8>, &'static str>{
 }
 
 // Do not silently strip a trailing newline or normalize unsafe clipboard content
-// on Windows. The review must show a separate step for every payload with a line break.
+// on any platform. Every payload with a line break must open a review.
 fn single_line_paste(text: &str) -> Result<Vec<u8>, &'static str> {
     if text.is_empty() { return Err("The clipboard has no text to paste."); }
     if text.len() > PASTE_LIMIT { return Err("Paste is limited to 4 KiB."); }
@@ -582,7 +582,7 @@ fn direct_paste(
             return Ok(Vec::new());
         }
         if alternate && !bracketed { return Err("Direct paste is unavailable in this full-screen program. Use the toolbar Paste to review the text."); }
-        single_line_paste(&text).map(|bytes|if bracketed {bracket_paste(&bytes)} else {bytes})
+        single_line_paste(&text).and_then(|bytes|if bracketed {checked_bracket_paste(&bytes)} else {Ok(bytes)})
     });
     match result {
         Ok(bytes) => { error.clear(); bytes }
@@ -626,16 +626,21 @@ fn bracket_paste(bytes: &[u8]) -> Vec<u8> {
     wrapped
 }
 
+fn checked_bracket_paste(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let framed=bracket_paste(bytes);
+    if framed.len()>terminal::MAX_INPUT { Err("Paste is too large for one protected terminal write.") } else { Ok(framed) }
+}
+
 fn reviewed_paste_bytes(text: &str, bracketed: bool) -> Result<Vec<u8>, &'static str> {
     if !bracketed || !text.contains(['\r', '\n']) {
-        return single_line_paste(text).map(|bytes| if bracketed { bracket_paste(&bytes) } else { bytes });
+        return single_line_paste(text).and_then(|bytes| if bracketed { checked_bracket_paste(&bytes) } else { Ok(bytes) });
     }
     if text.len() > PASTE_LIMIT { return Err("Paste is limited to 4 KiB."); }
     let lines = text.replace("\r\n", "\n").replace('\r', "\n");
     if lines.chars().any(|c| (c != '\n' && c.is_control()) || matches!(c, '\u{2028}' | '\u{2029}')) {
         return Err("Paste contains unsafe control characters. Nothing was sent.");
     }
-    Ok(bracket_paste(lines.as_bytes()))
+    checked_bracket_paste(lines.as_bytes())
 }
 
 #[derive(Default)]
@@ -932,7 +937,7 @@ impl TerminalUi {
                 let mut page_direction=0_isize;
                 let (mut offset, limit)=t.session.as_mut().map(Session::scrollback).unwrap_or_default();
                 let alternate=t.session.as_ref().is_some_and(|s|s.screen().alternate_screen());
-                let bracketed=cfg!(target_os="linux") && t.session.as_ref().is_some_and(|s|s.screen().bracketed_paste());
+                let bracketed=t.session.as_ref().is_some_and(|s|s.screen().bracketed_paste());
                 let page_rows=t.session.as_ref().map_or(1,|s|s.screen().size().0.saturating_sub(1).max(1)) as isize;
                 let previous_font=deck.terminal_font;
                 ui.horizontal_wrapped(|ui| {
@@ -2072,6 +2077,119 @@ mod tests {
             frame(&mut deck,vec![enter(false,false)]);
         }
         assert!(first.input.try_recv().is_err() && second.input.try_recv().is_err());
+    }
+
+
+    #[test]
+    fn cross_platform_reviewed_paste_checks_exact_session_and_explicit_enter() {
+        use egui::{Event,Pos2,PointerButton::{Primary,Secondary}};
+        let ctx=egui::Context::default();
+        let book=crate::demo_book();
+        let mut deck=TerminalUi::default();
+        let frame=|deck:&mut TerminalUi,events|ctx.run(egui::RawInput{
+            screen_rect:Some(egui::Rect::from_min_size(Pos2::ZERO,egui::vec2(1100.,720.))),
+            focused:true,events,..Default::default()
+        },|c|deck.panel(c,false)).shapes.into_iter().filter_map(|s|
+            if let egui::Shape::Text(t)=s.shape {Some((t.galley.text().to_owned(),t.visual_bounding_rect().center()))} else {None}
+        ).collect::<Vec<_>>();
+        let point=|view:&[(String,Pos2)],label:&str|view.iter().rev().find(|(s,_)|s==label).unwrap_or_else(||panic!("missing {label}")).1;
+        let click=|deck:&mut TerminalUi,pos,button| {
+            let e=|pressed|Event::PointerButton{pos,button,pressed,modifiers:Modifiers::NONE};
+            frame(deck,vec![Event::PointerMoved(pos),e(true)]);
+            frame(deck,vec![e(false)]);
+            frame(deck,vec![])
+        };
+        let review=|deck:&mut TerminalUi|{for _ in 0..3 {frame(deck,vec![]);}frame(deck,vec![])};
+        let body=egui::pos2(410.,590.);
+        let menu=|deck:&mut TerminalUi,text:&str|{
+            let view=click(deck,body,Secondary);
+            #[cfg(windows)]
+            ctx.data_mut(|d|d.insert_temp(egui::Id::new("test-windows-paste"),text.to_owned()));
+            click(deck,point(&view,"Paste"),Primary);
+            #[cfg(not(windows))]
+            {
+                let ticket=deck.clipboard_pending.as_ref().expect("native clipboard ticket").ticket;
+                ctx.data_mut(|d|d.insert_temp(egui::Id::new("drakops-clipboard-reply"),(ticket,Some(text.to_owned()))));
+                frame(deck,vec![]);
+            }
+        };
+        let key=|key,pressed,modifiers|Event::Key{key,physical_key:None,pressed,repeat:false,modifiers};
+        let (enabled,first)=crate::terminal::tests::synthetic_io();
+        let (disabled,second)=crate::terminal::tests::synthetic_io();
+        first.output.send(b"\x1b[?2004h".to_vec()).unwrap();
+        deck.start_with(&book.devices[1],Route::Saved,false,false,|_|Ok(disabled));
+        deck.start_with(&book.devices[0],Route::Lan,false,false,|_|Ok(enabled));
+        let enabled_id=deck.tabs[deck.selected].id;
+        frame(&mut deck,vec![]);
+        let shortcut=if cfg!(target_os="macos") {
+            Modifiers{mac_cmd:true,command:true,..Modifiers::NONE}
+        } else {
+            Modifiers{ctrl:true,shift:true,..Modifiers::NONE}
+        };
+        frame(&mut deck,vec![Event::Paste("only\n".into()),key(Key::V,true,shortcut),key(Key::Enter,true,Modifiers::NONE)]);
+        assert_eq!(deck.paste_draft.as_ref().expect("trailing LF review").text,"only\n");
+        assert!(first.input.try_recv().is_err());
+        let view=review(&mut deck);
+        click(&mut deck,point(&view,"Cancel"),Primary);
+        assert!(deck.paste_draft.is_none() && first.input.try_recv().is_err());
+        menu(&mut deck,"alpha\r\nbeta\r\n");
+        assert_eq!(deck.paste_draft.as_ref().expect("prefilled review").text,"alpha\r\nbeta\r\n");
+        assert!(first.input.try_recv().is_err() && second.input.try_recv().is_err());
+        let view=review(&mut deck);
+        click(&mut deck,point(&view,"Send to terminal"),Primary);
+        assert_eq!(first.input.try_recv().unwrap(),b"\x1b[200~alpha\nbeta\n\x1b[201~");
+        assert!(first.input.try_recv().is_err() && second.input.try_recv().is_err());
+
+        deck.select(0);
+        frame(&mut deck,vec![]);
+        menu(&mut deck,"alpha\nbeta");
+        let view=review(&mut deck);
+        assert!(view.iter().any(|(s,_)|s.starts_with("Nothing was sent.")));
+        click(&mut deck,point(&view,"Send to terminal"),Primary);
+        assert!(deck.paste_draft.is_some() && second.input.try_recv().is_err());
+        let view=review(&mut deck);
+        click(&mut deck,point(&view,"Cancel"),Primary);
+
+        deck.select(1);
+        let view=frame(&mut deck,vec![]);
+        click(&mut deck,point(&view,"Disconnect"),Primary);
+        first.finish();
+        frame(&mut deck,vec![]);
+        let (replacement,third)=crate::terminal::tests::synthetic_io();
+        deck.start_with(&book.devices[0],Route::Lan,false,false,|_|Ok(replacement));
+        assert_ne!(enabled_id,deck.tabs[deck.selected].id);
+        frame(&mut deck,vec![]);
+        frame(&mut deck,vec![Event::Paste("only\n".into())]);
+        let view=review(&mut deck);
+        assert!(view.iter().any(|(s,_)|s.starts_with("Nothing was sent.")));
+        click(&mut deck,point(&view,"Send to terminal"),Primary);
+        assert!(deck.paste_draft.is_some() && third.input.try_recv().is_err());
+        let view=review(&mut deck);
+        click(&mut deck,point(&view,"Cancel"),Primary);
+        frame(&mut deck,vec![key(Key::Enter,false,Modifiers::NONE)]);
+        for _ in 0..2 {
+            menu(&mut deck,"same benign line");
+            assert_eq!(third.input.try_recv().unwrap(),b"same benign line");
+            assert!(third.input.try_recv().is_err());
+            frame(&mut deck,vec![key(Key::Enter,true,Modifiers::NONE)]);
+            assert_eq!(third.input.try_recv().unwrap(),b"\r");
+            frame(&mut deck,vec![key(Key::Enter,false,Modifiers::NONE)]);
+        }
+    }
+
+    #[test]
+    fn cross_platform_direct_paste_frames_only_supported_sessions() {
+        let mut error=String::new();
+        let mut draft=None;
+        let mut capture=true;
+        let paste=|alternate,bracketed,error:&mut String,draft:&mut Option<PasteDraft>,capture:&mut bool|
+            direct_paste(Ok("plain".to_owned()),alternate,bracketed,error,draft,capture);
+        assert_eq!(paste(false,false,&mut error,&mut draft,&mut capture),b"plain");
+        assert_eq!(paste(false,true,&mut error,&mut draft,&mut capture),b"\x1b[200~plain\x1b[201~");
+        assert!(paste(true,false,&mut error,&mut draft,&mut capture).is_empty());
+        assert!(!error.is_empty() && draft.is_none());
+        assert_eq!(paste(true,true,&mut error,&mut draft,&mut capture),b"\x1b[200~plain\x1b[201~");
+        assert!(error.is_empty() && draft.is_none());
     }
 
     #[cfg(windows)]

@@ -295,6 +295,33 @@ fn ssh_arguments(args: &[String]) -> Result<Vec<String>, String> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[cfg(target_os="macos")]
+    #[test]
+    fn native_darwin_terminal_preserves_bracket_frame() {
+        // Exercise the exact Session/portable-pty path, without SSH or the desktop.
+        let mut cmd=portable_pty::CommandBuilder::new("/usr/bin/python3");
+        cmd.args(["-I","-c",r#"
+import os,select,time,tty
+tty.setraw(0)
+os.write(1,b'\x1b[?2004h\r\n[private-ready]\r\n')
+got=b''
+until=time.monotonic()+3
+while time.monotonic()<until:
+    if select.select([0],[],[],.1)[0]:
+        got+=os.read(0,4096)
+    elif got.endswith(b'\x1b[201~'):
+        break
+os.write(1,('\r\n[got:'+got.hex()+']\r\n').encode())
+time.sleep(1)
+"#]);
+        let mut s=Session::spawn(cmd,24,100).unwrap();
+        until(&mut s,|s|s.state()==&State::Running && s.screen().contents().contains("[private-ready]"));
+        assert!(s.screen().bracketed_paste(),"Darwin PTY did not deliver mode 2004");
+        s.send(b"\x1b[200~alpha\nbeta\n\x1b[201~").unwrap();
+        until(&mut s,|s|s.screen().contents().contains("[got:"));
+        assert!(s.screen().contents().contains("[got:1b5b3230307e616c7068610a626574610a1b5b3230317e]"),"{:?}",s.screen().contents());
+    }
+
     use super::*;
 
     #[test]
