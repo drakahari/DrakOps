@@ -6,10 +6,14 @@ DrakOps keeps the computers you manage in one place and opens SSH connections to
 
 ## Downloads and walkthrough
 
-- [Windows x64: DrakOps 0.1.0 RC5](https://github.com/drakahari/DrakOps/releases/tag/v0.1.0-rc.5): unsigned portable ZIP with Direct3D 12.
-- [Linux x86_64: DrakOps RC5 Connection Update](https://github.com/drakahari/DrakOps/releases/tag/v0.1.0-rc.5-linux.2): portable archive, requires glibc 2.39 or newer and OpenGL. Settings → About shows `0.1.0-rc.5+paste.1.ui.local.1`; the original build label is retained to distribute the exact tested executable.
+[DrakOps 0.1.0 RC6](https://github.com/drakahari/DrakOps/releases/tag/v0.1.0-rc.6) is the current prerelease for all three platforms. Settings → About shows `0.1.0-rc.6` on each.
+
+- [Linux x86_64](https://github.com/drakahari/DrakOps/releases/download/v0.1.0-rc.6/DrakOps-0.1.0-rc.6-Linux-x86_64.tar.gz): portable archive; requires glibc 2.39 or newer and OpenGL.
+- [Windows x64](https://github.com/drakahari/DrakOps/releases/download/v0.1.0-rc.6/DrakOps-0.1.0-rc.6-Windows-x64.zip): unsigned portable ZIP with Direct3D 12.
+- [macOS Apple Silicon](https://github.com/drakahari/DrakOps/releases/download/v0.1.0-rc.6/DrakOps-0.1.0-rc.6-macOS-arm64.zip): ad hoc signed ZIP, not Apple-notarized.
+- [SHA-256 checksums](https://github.com/drakahari/DrakOps/releases/download/v0.1.0-rc.6/SHA256SUMS.txt).
+
 - [Watch the one-device walkthrough on YouTube](https://youtu.be/O0VCrI6YF0Q) · [Download MP4](https://github.com/drakahari/DrakOps/releases/download/v0.1.0-rc.1/DrakOps-0.1.0-rc.1-Walkthrough.mp4).
-- [macOS Apple Silicon: DrakOps 0.1.0 RC5](https://github.com/drakahari/DrakOps/releases/tag/v0.1.0-rc.5): prerelease ZIP, ad-hoc signed and not Apple-notarized.
 
 ## Quick start: connect to one computer
 
